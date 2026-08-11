@@ -4523,6 +4523,7 @@ class GGMLQuantizationType(IntEnum):
     Q8_0_ROCMFPX      = 103
     Q3_0_ROCMFPX      = 104
     Q2_0_ROCMFPX      = 107
+    Q4_0_ROCMFP4_UE4M4_FAST = 108
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -4596,6 +4597,9 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q6_0_ROCMFPX_LEAN     = 116
     MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN = 117
     MOSTLY_Q2_0_ROCMFPX  = 119  # except 1d tensors
+    MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST = 120
+    MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX = 121
+    MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN = 122
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -4725,6 +4729,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_0_ROCMFPX:      (32, 32 + 1),
     GGMLQuantizationType.Q3_0_ROCMFPX:      (32, 12 + 2),
     GGMLQuantizationType.Q2_0_ROCMFPX:      (32, 8 + 2),
+    GGMLQuantizationType.Q4_0_ROCMFP4_UE4M4_FAST: (32, 1 + 16),
 }
 
 

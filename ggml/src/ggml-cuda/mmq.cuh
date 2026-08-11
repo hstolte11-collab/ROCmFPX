@@ -74,6 +74,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q4_0_ROCMFP4:
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
         case GGML_TYPE_Q3_0_ROCMFPX:
         case GGML_TYPE_Q2_0_ROCMFPX:
         case GGML_TYPE_Q6_0_ROCMFPX:
@@ -207,6 +208,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q4_0_ROCMFP4:
                                 return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
                                 return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_NVFP4:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_Q2_K:    return MMQ_DP4A_TXS_Q2_K;
@@ -263,6 +265,7 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_Q4_0_ROCMFP4:
                                 return MMQ_MMA_TILE_X_K_Q3_K;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
                                 return MMQ_MMA_TILE_X_K_Q8_0;
 #if defined(BLACKWELL_MMA_AVAILABLE)
         case GGML_TYPE_NVFP4:   return MMQ_MMA_TILE_X_K_FP4;
@@ -991,7 +994,7 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
     }
 }
 
-template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_rocmfp4_fast(
+template <bool ue4m4, int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_rocmfp4_fast_impl(
     const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int nwarps = mmq_get_nwarps_device();
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -1000,7 +1003,8 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
 #else
-    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q4_0_ROCMFP4_FAST, mmq_y);
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(
+        ue4m4 ? GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST : GGML_TYPE_Q4_0_ROCMFP4_FAST, mmq_y);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -1047,7 +1051,7 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         }
 
         const block_rocmfp4_fast * bxi = (const block_rocmfp4_fast *) x + kbx0 + i*stride + kbxd;
-        const float d = rocmfp4_ue4m3_to_fp32_half_finite(bxi->e);
+        const float d = ue4m4 ? rocmfp4_ue4m4_to_fp32(bxi->e) : rocmfp4_ue4m3_to_fp32_half_finite(bxi->e);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_df[i*MMQ_MMA_TILE_X_K_Q8_0                 + kbxd] = d;
@@ -1055,6 +1059,16 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+}
+
+template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_rocmfp4_fast(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    load_tiles_rocmfp4_fast_impl<false, mmq_y, need_check>(x, x_tile, kbx0, i_max, stride);
+}
+
+template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_rocmfp4_ue4m4_fast(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    load_tiles_rocmfp4_fast_impl<true, mmq_y, need_check>(x, x_tile, kbx0, i_max, stride);
 }
 
 template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_rocmfpx_fp2(
@@ -3835,6 +3849,18 @@ struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_Q4_0_ROCMFP4_FAST> {
 };
 
 template <int mmq_x, int mmq_y, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST> {
+    static constexpr int              vdr          = VDR_ROCMFP4_FAST_Q8_1_MMQ;
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_rocmfp4_ue4m4_fast<mmq_y, need_check>;
+#if GGML_ROCMFP4_FAST_MMQ_CACHE_DA
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma_cached_da<mmq_x, mmq_y, MMQ_Q8_1_DS_LAYOUT_D4>;
+#else
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y, MMQ_Q8_1_DS_LAYOUT_D4>;
+#endif
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y>;
+};
+
+template <int mmq_x, int mmq_y, bool need_check>
 struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_Q3_0_ROCMFPX> {
     static constexpr int              vdr          = VDR_ROCMFP3_Q8_1_MMQ;
     static constexpr load_tiles_mmq_t load_tiles   = load_tiles_rocmfpx_fp3<mmq_y, need_check>;
@@ -4010,7 +4036,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks
-    constexpr int ne_block = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_0_ROCMFP4 || type == GGML_TYPE_Q4_0_ROCMFP4_FAST || type == GGML_TYPE_NVFP4) ? QK_K : 4 * QK8_1;
+    constexpr int ne_block = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_0_ROCMFP4 || type == GGML_TYPE_Q4_0_ROCMFP4_FAST ||
+                              type == GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST || type == GGML_TYPE_NVFP4) ? QK_K : 4 * QK8_1;
 #else
     constexpr int ne_block = 4 * QK8_1;
 #endif  // defined(BLACKWELL_MMA_AVAILABLE)
@@ -4699,6 +4726,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_0_ROCMFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_0_ROCMFP4_FAST);
+extern DECL_MMQ_CASE(GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST);
 extern DECL_MMQ_CASE(GGML_TYPE_Q3_0_ROCMFPX);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0_ROCMFPX);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_0_ROCMFPX);

@@ -423,7 +423,8 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             case GGML_TYPE_TQ1_0:
             case GGML_TYPE_TQ2_0:   return_type = GGML_TYPE_Q4_0;   break;
             case GGML_TYPE_Q4_0_ROCMFP4:
-            case GGML_TYPE_Q4_0_ROCMFP4_FAST: return_type = GGML_TYPE_Q4_0; break;
+            case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+            case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST: return_type = GGML_TYPE_Q4_0; break;
             case GGML_TYPE_Q3_0_ROCMFPX:
             case GGML_TYPE_Q2_0_ROCMFPX:
             case GGML_TYPE_Q6_0_ROCMFPX:
@@ -506,6 +507,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     };
     auto rocmfpx_is_family = [&] (llama_ftype ftype) {
         return rocmfpx_is_q3_family(ftype) || rocmfpx_is_q6_family(ftype) || rocmfpx_is_q8_family(ftype);
+    };
+    auto rocmfp4_ue4m4_is_strix = [] (llama_ftype ftype) {
+        return ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX ||
+               ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN;
+    };
+    auto rocmfp4_ue4m4_is_family = [&] (llama_ftype ftype) {
+        return ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST || rocmfp4_ue4m4_is_strix(ftype);
     };
     auto rocmfpx_sensitive_tensor_type = [&] (llama_ftype ftype) {
         switch (ftype) {
@@ -602,6 +610,14 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             if (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST) {
                 new_type = GGML_TYPE_Q4_0_ROCMFP4_FAST;
             }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST) {
+                new_type = GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
+            }
+            else if (rocmfp4_ue4m4_is_strix(ftype)) {
+                new_type = category == tensor_category::TOKEN_EMBD ?
+                    (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN ? GGML_TYPE_Q5_K : GGML_TYPE_Q6_K) :
+                    GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
+            }
             else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN ||
                 ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT ||
                 ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT ||
@@ -644,7 +660,10 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         if (qs.params->token_embedding_type < GGML_TYPE_COUNT) {
             new_type = qs.params->token_embedding_type;
         } else {
-            if (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN ||
+            if (rocmfp4_ue4m4_is_strix(ftype)) {
+                new_type = ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN ? GGML_TYPE_Q5_K : GGML_TYPE_Q6_K;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN ||
                 ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT ||
                 ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT ||
                 ftype == LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX ||
@@ -757,7 +776,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             // nearly negligible increase in model size by quantizing this tensor with more bits:
             if (new_type == GGML_TYPE_Q3_K || new_type == GGML_TYPE_Q4_K) new_type = GGML_TYPE_Q5_K;
         }
-        if (qs.model.hparams.n_expert == 8 && !rocmfpx_is_family(ftype)) {
+        if (qs.model.hparams.n_expert == 8 && !rocmfpx_is_family(ftype) && !rocmfp4_ue4m4_is_family(ftype)) {
             // for the 8-expert model, bumping this to Q8_0 trades just ~128MB
             // TODO: explore better strategies
             new_type = GGML_TYPE_Q8_0;
@@ -787,7 +806,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             // faster single-scale ROCmFP4 path.
             new_type = GGML_TYPE_Q4_0_ROCMFP4;
         }
-        else if (qs.model.hparams.n_expert == 8 && !rocmfpx_is_family(ftype)) {
+        else if (qs.model.hparams.n_expert == 8 && !rocmfpx_is_family(ftype) && !rocmfp4_ue4m4_is_family(ftype)) {
             // for the 8-expert model, bumping this to Q8_0 trades just ~128MB
             // TODO: explore better strategies
             new_type = GGML_TYPE_Q8_0;
@@ -1057,8 +1076,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_mod
             // cost is a few MB on tensors this small. Runs before the shape
             // fallback below so any Q8_0 shape mismatch is still handled.
             if (tensor_is_draft_sensitive_projection(tensor->name) &&
-                (new_type == GGML_TYPE_Q4_0_ROCMFP4      ||
+                (new_type == GGML_TYPE_Q4_0_ROCMFP4       ||
                  new_type == GGML_TYPE_Q4_0_ROCMFP4_FAST ||
+                 new_type == GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST ||
                  new_type == GGML_TYPE_Q3_0_ROCMFPX      ||
                  new_type == GGML_TYPE_Q4_0)) {
                 new_type = GGML_TYPE_Q8_0;
@@ -1154,7 +1174,9 @@ static bool llama_tensor_allows_requantize_to_rocmfp4(const ggml_type src_type, 
     //            gfx1151-tuned in mmvq.cu) for a quality-free speedup; requantize
     //            only when an A/B test passes.
     const bool src_ok = src_type == GGML_TYPE_NVFP4 || src_type == GGML_TYPE_Q4_0;
-    const bool dst_ok = dst_type == GGML_TYPE_Q4_0_ROCMFP4 || dst_type == GGML_TYPE_Q4_0_ROCMFP4_FAST;
+    const bool dst_ok = dst_type == GGML_TYPE_Q4_0_ROCMFP4 ||
+                        dst_type == GGML_TYPE_Q4_0_ROCMFP4_FAST ||
+                        dst_type == GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
     return src_ok && dst_ok;
 }
 
@@ -1197,6 +1219,9 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT: return GGML_TYPE_Q4_0_ROCMFP4_FAST;
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX: return GGML_TYPE_Q4_0_ROCMFP4_FAST;
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN: return GGML_TYPE_Q4_0_ROCMFP4_FAST;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST: return GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX: return GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN: return GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST;
         case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX: return GGML_TYPE_Q3_0_ROCMFPX;
         case LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX: return GGML_TYPE_Q2_0_ROCMFPX;
         case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX: return GGML_TYPE_Q6_0_ROCMFPX;

@@ -72,6 +72,16 @@ static __device__ __forceinline__ void dequantize_rocmfp4_fast(const void * vx, 
     v.y = d * rocmfp4_decode_i8(q >> 4);
 }
 
+static __device__ __forceinline__ void dequantize_rocmfp4_ue4m4_fast(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_rocmfp4_ue4m4_fast * x = (const block_rocmfp4_ue4m4_fast *) vx;
+
+    const int q = x[ib].qs[iqs];
+    const float d = rocmfp4_ue4m4_to_fp32(x[ib].e);
+
+    v.x = d * rocmfp4_decode_i8(q);
+    v.y = d * rocmfp4_decode_i8(q >> 4);
+}
+
 template<int qs>
 static __device__ __forceinline__ uint32_t rocmfpx_load_qs_window_cuda(const uint8_t * src, const int byte_pos) {
     uint32_t v = (uint32_t) src[byte_pos + 0];

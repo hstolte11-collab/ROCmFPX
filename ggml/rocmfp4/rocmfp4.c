@@ -112,6 +112,12 @@ static inline float rocmfp4_ue4m3_to_fp32_half(uint8_t e) {
     return e <= 0x7e ? rocmfp4_scale_ue4m3_half[e] : 0.0f;
 }
 
+static inline float rocmfp4_ue4m4_to_fp32(uint8_t e) {
+    const int exponent = e >> 4;
+    const int mantissa = e & 0x0f;
+    return exponent == 0 ? ldexpf((float) mantissa, -11) : ldexpf((float) (16 + mantissa), exponent - 12);
+}
+
 static inline uint8_t rocmfp4_best_index_scaled_finite(float x, float inv_scale_half) {
     // Exact nearest-neighbor thresholds for Codebook10:
     //   0, +/-1, +/-2, +/-3, +/-4, +/-6, +/-8, +/-10
@@ -449,6 +455,47 @@ static uint8_t rocmfp4_choose_scale_ue4m3(const float * x, int n, const float * 
     return rocmfp4_choose_scale_ue4m3_exhaustive_unweighted(x, n, max_abs, all_finite);
 }
 
+static uint8_t rocmfp4_choose_scale_ue4m4(const float * x, int n, const float * quant_weights, float sigma2) {
+    float mse_weights[QK_ROCMFP4];
+    const float * weights = NULL;
+
+    if (quant_weights) {
+        float max_abs;
+        float max_abs_weight;
+        bool all_finite;
+        rocmfp4_prepare_mse_weights(mse_weights, x, n, quant_weights, sigma2, &max_abs, &max_abs_weight, &all_finite);
+        GGML_UNUSED(max_abs);
+        GGML_UNUSED(max_abs_weight);
+        GGML_UNUSED(all_finite);
+        weights = mse_weights;
+    }
+
+    uint8_t best_e = 0;
+    double best_sse = DBL_MAX;
+
+    for (int e = 0; e < 256; ++e) {
+        const float scale = rocmfp4_ue4m4_to_fp32((uint8_t) e);
+        const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+        double sse = 0.0;
+
+        for (int i = 0; i < n; ++i) {
+            const uint8_t q = rocmfp4_best_index_scaled(x[i], inv_scale);
+            const float reconstruction = scale * (float) rocmfp4_decode(q);
+            const float delta = x[i] - reconstruction;
+            const double d = (double) delta;
+            volatile double term = d*d;
+            sse += weights ? (double) weights[i] * term : term;
+        }
+
+        if (sse < best_sse) {
+            best_sse = sse;
+            best_e = (uint8_t) e;
+        }
+    }
+
+    return best_e;
+}
+
 static void rocmfp4_quantize_row_q4_0_weighted(
         const float * GGML_RESTRICT x, block_rocmfp4 * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
     assert(k % QK_ROCMFP4 == 0);
@@ -509,6 +556,34 @@ static void rocmfp4_quantize_row_q4_0_fast_weighted(
     }
 }
 
+static void rocmfp4_quantize_row_q4_0_ue4m4_fast_weighted(
+        const float * GGML_RESTRICT x, block_rocmfp4_ue4m4_fast * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
+    assert(k % QK_ROCMFP4 == 0);
+
+    float sum_x2 = 0.0f;
+    for (int64_t i = 0; i < k; ++i) {
+        sum_x2 += x[i]*x[i];
+    }
+    const float sigma2 = sum_x2 / (float) k;
+
+    const int64_t nb = k / QK_ROCMFP4;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib*QK_ROCMFP4;
+        const float * qw = quant_weights ? quant_weights + ib*QK_ROCMFP4 : NULL;
+        const uint8_t e = rocmfp4_choose_scale_ue4m4(xb, QK_ROCMFP4, qw, sigma2);
+        const float scale = rocmfp4_ue4m4_to_fp32(e);
+        const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+
+        y[ib].e = e;
+
+        for (int j = 0; j < QK_ROCMFP4/2; ++j) {
+            const uint8_t q0 = rocmfp4_best_index_scaled(xb[j],                 inv_scale);
+            const uint8_t q1 = rocmfp4_best_index_scaled(xb[j + QK_ROCMFP4/2], inv_scale);
+            y[ib].qs[j] = q0 | (q1 << 4);
+        }
+    }
+}
+
 void rocmfp4_quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_rocmfp4 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_ROCMFP4 == 0);
 
@@ -553,6 +628,10 @@ void rocmfp4_quantize_row_q4_0_fast_ref(const float * GGML_RESTRICT x, block_roc
     }
 }
 
+void rocmfp4_quantize_row_q4_0_ue4m4_fast_ref(const float * GGML_RESTRICT x, block_rocmfp4_ue4m4_fast * GGML_RESTRICT y, int64_t k) {
+    rocmfp4_quantize_row_q4_0_ue4m4_fast_weighted(x, y, k, NULL);
+}
+
 void rocmfp4_dequantize_row_q4_0(const block_rocmfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_ROCMFP4 == 0);
 
@@ -582,12 +661,30 @@ void rocmfp4_dequantize_row_q4_0_fast(const block_rocmfp4_fast * GGML_RESTRICT x
     }
 }
 
+void rocmfp4_dequantize_row_q4_0_ue4m4_fast(const block_rocmfp4_ue4m4_fast * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_ROCMFP4 == 0);
+
+    const int64_t nb = k / QK_ROCMFP4;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = rocmfp4_ue4m4_to_fp32(x[ib].e);
+
+        for (int j = 0; j < QK_ROCMFP4/2; ++j) {
+            y[ib*QK_ROCMFP4 + j]                 = (float) rocmfp4_decode(x[ib].qs[j] & 0x0f) * d;
+            y[ib*QK_ROCMFP4 + j + QK_ROCMFP4/2] = (float) rocmfp4_decode(x[ib].qs[j] >> 4)   * d;
+        }
+    }
+}
+
 void rocmfp4_quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     rocmfp4_quantize_row_q4_0_ref(x, (block_rocmfp4 *) y, k);
 }
 
 void rocmfp4_quantize_row_q4_0_fast(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     rocmfp4_quantize_row_q4_0_fast_ref(x, (block_rocmfp4_fast *) y, k);
+}
+
+void rocmfp4_quantize_row_q4_0_ue4m4_fast(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    rocmfp4_quantize_row_q4_0_ue4m4_fast_ref(x, (block_rocmfp4_ue4m4_fast *) y, k);
 }
 
 size_t rocmfp4_quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
@@ -626,6 +723,24 @@ size_t rocmfp4_quantize_q4_0_fast(const float * GGML_RESTRICT src, void * GGML_R
     return nrows * row_size;
 }
 
+size_t rocmfp4_quantize_q4_0_ue4m4_fast(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST, n_per_row);
+
+    if (!imatrix) {
+        rocmfp4_quantize_row_q4_0_ue4m4_fast_ref(src, (block_rocmfp4_ue4m4_fast *) dst, nrows*n_per_row);
+        return nrows * row_size;
+    }
+
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        rocmfp4_quantize_row_q4_0_ue4m4_fast_weighted(src, (block_rocmfp4_ue4m4_fast *) qrow, n_per_row, imatrix);
+        src += n_per_row;
+        qrow += row_size;
+    }
+
+    return nrows * row_size;
+}
+
 bool rocmfp4_validate_row_data(const void * data, size_t nbytes) {
     if (nbytes % sizeof(block_rocmfp4) != 0) {
         return false;
@@ -656,6 +771,11 @@ bool rocmfp4_validate_row_data_fast(const void * data, size_t nbytes) {
     }
 
     return true;
+}
+
+bool rocmfp4_validate_row_data_ue4m4_fast(const void * data, size_t nbytes) {
+    GGML_UNUSED(data);
+    return nbytes % sizeof(block_rocmfp4_ue4m4_fast) == 0;
 }
 
 #ifdef ROCMFP4_X86_AVX2_DISPATCH
@@ -708,6 +828,19 @@ static void rocmfp4_vec_dot_q4_0_fast_q8_0_avx2(
     float sumf = 0.0f;
     for (int ib = 0; ib < nb; ++ib) {
         const float d = rocmfp4_ue4m3_to_fp32_half(x[ib].e) * ggml_fp16_to_fp32(y[ib].d);
+        int sumi0, sumi1;
+        rocmfp4_block_isums_avx2(x[ib].qs, y[ib].qs, &sumi0, &sumi1);
+        sumf += d * (float) (sumi0 + sumi1);
+    }
+    *s = sumf;
+}
+
+__attribute__((target("avx2")))
+static void rocmfp4_vec_dot_q4_0_ue4m4_fast_q8_0_avx2(
+        int nb, float * GGML_RESTRICT s, const block_rocmfp4_ue4m4_fast * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = rocmfp4_ue4m4_to_fp32(x[ib].e) * ggml_fp16_to_fp32(y[ib].d);
         int sumi0, sumi1;
         rocmfp4_block_isums_avx2(x[ib].qs, y[ib].qs, &sumi0, &sumi1);
         sumf += d * (float) (sumi0 + sumi1);
@@ -782,6 +915,43 @@ void rocmfp4_vec_dot_q4_0_fast_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
 
     for (int ib = 0; ib < nb; ++ib) {
         const float d = rocmfp4_ue4m3_to_fp32_half(x[ib].e) * ggml_fp16_to_fp32(y[ib].d);
+        int sumi = 0;
+
+        for (int j = 0; j < QK_ROCMFP4/2; ++j) {
+            const uint8_t q = x[ib].qs[j];
+            sumi += rocmfp4_decode_table(q)      * y[ib].qs[j];
+            sumi += rocmfp4_decode_table(q >> 4) * y[ib].qs[j + QK_ROCMFP4/2];
+        }
+
+        sumf += d * (float) sumi;
+    }
+
+    *s = sumf;
+}
+
+void rocmfp4_vec_dot_q4_0_ue4m4_fast_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    assert(n % QK_ROCMFP4 == 0);
+    assert(QK_ROCMFP4 == QK8_0);
+
+    const block_rocmfp4_ue4m4_fast * GGML_RESTRICT x = (const block_rocmfp4_ue4m4_fast *) vx;
+    const block_q8_0                * GGML_RESTRICT y = (const block_q8_0 *) vy;
+    const int nb = n / QK_ROCMFP4;
+
+#ifdef ROCMFP4_X86_AVX2_DISPATCH
+    if (__builtin_cpu_supports("avx2")) {
+        rocmfp4_vec_dot_q4_0_ue4m4_fast_q8_0_avx2(nb, s, x, y);
+        return;
+    }
+#endif
+
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = rocmfp4_ue4m4_to_fp32(x[ib].e) * ggml_fp16_to_fp32(y[ib].d);
         int sumi = 0;
 
         for (int j = 0; j < QK_ROCMFP4/2; ++j) {

@@ -5721,6 +5721,13 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     return false;
                 }
             } break;
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
+            {
+                if (!rocmfp4_validate_row_data_ue4m4_fast(data, nbytes)) {
+                    fprintf(stderr, "%s: invalid ROCmFP4 UE4M4 fast row data\n", __func__);
+                    return false;
+                }
+            } break;
         case GGML_TYPE_Q3_0_ROCMFPX:
             {
                 if (!rocmfpx_validate_row_data_fp3(data, nbytes)) {

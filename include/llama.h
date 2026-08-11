@@ -171,6 +171,9 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN     = 116, // ROCmFPx 6-bit size/speed-biased routing
         LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN = 117, // ROCmFPx 6-bit agent routing without Q8-heavy boosts
         LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX          = 119, // ROCmFPx 2-bit S40 codebook + dual UE4M3 scales
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST = 120, // ROCmFP4 Codebook10 + unsigned E4M4 scale
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX = 121, // UE4M4-only Strix recipe + Q6_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN = 122, // UE4M4-only Strix recipe + Q5_K token embeddings
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

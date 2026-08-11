@@ -108,6 +108,18 @@ static __device__ __forceinline__ float rocmfp4_ue4m3_to_fp32_half_finite(uint8_
 #endif
 }
 
+static __device__ __forceinline__ float rocmfp4_ue4m4_to_fp32(uint8_t x) {
+    const int exp = x >> 4;
+    const int man = x & 0x0f;
+
+    if (exp == 0) {
+        return (float) man * (1.0f / 2048.0f);
+    }
+
+    const uint32_t bits = ((uint32_t) exp + 119u) << 23 | ((uint32_t) man << 19);
+    return rocmfp4_u32_as_f32(bits);
+}
+
 static __device__ __forceinline__ float rocmfpx_ue4m3_to_fp32_finite(uint8_t x) {
     if (x > 0x7e) {
         return 0.0f;

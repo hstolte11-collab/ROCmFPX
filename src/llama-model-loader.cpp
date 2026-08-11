@@ -45,6 +45,9 @@ static std::string llama_model_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT: return "Q4_0_ROCMFP4_FAST_COHERENT";
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX:    return "Q4_0_ROCMFP4_STRIX";
         case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN: return "Q4_0_ROCMFP4_STRIX_LEAN";
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST: return "Q4_0_ROCMFP4_UE4M4_FAST";
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX: return "Q4_0_ROCMFP4_UE4M4_STRIX";
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN: return "Q4_0_ROCMFP4_UE4M4_STRIX_LEAN";
         case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX: return "Q3_0_ROCMFPX";
         case LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX: return "Q2_0_ROCMFPX";
         case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX: return "Q6_0_ROCMFPX";
@@ -820,6 +823,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q4_0:    ftype = LLAMA_FTYPE_MOSTLY_Q4_0;    break;
             case GGML_TYPE_Q4_0_ROCMFP4: ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4; break;
             case GGML_TYPE_Q4_0_ROCMFP4_FAST: ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST; break;
+            case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST: ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST; break;
             case GGML_TYPE_Q3_0_ROCMFPX: ftype = LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX; break;
             case GGML_TYPE_Q2_0_ROCMFPX: ftype = LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX; break;
             case GGML_TYPE_Q6_0_ROCMFPX: ftype = LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX; break;

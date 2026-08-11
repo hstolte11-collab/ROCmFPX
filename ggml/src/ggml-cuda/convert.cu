@@ -1058,6 +1058,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4>;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_fast>;
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
+            return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_ue4m4_fast>;
         case GGML_TYPE_Q2_0_ROCMFPX:
             return dequantize_block_cuda<QK_ROCMFP2, QR_ROCMFP2, dequantize_rocmfpx_fp2>;
         case GGML_TYPE_Q3_0_ROCMFPX:
@@ -1097,6 +1099,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4>;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_fast>;
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
+            return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_ue4m4_fast>;
         case GGML_TYPE_Q2_0_ROCMFPX:
             return dequantize_block_cuda<QK_ROCMFP2, QR_ROCMFP2, dequantize_rocmfpx_fp2>;
         case GGML_TYPE_Q3_0_ROCMFPX:
@@ -1136,6 +1140,8 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4>;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_fast>;
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
+            return dequantize_block_cuda<QK_ROCMFP4, QR_ROCMFP4, dequantize_rocmfp4_ue4m4_fast>;
         case GGML_TYPE_Q2_0_ROCMFPX:
             return dequantize_block_cuda<QK_ROCMFP2, QR_ROCMFP2, dequantize_rocmfpx_fp2>;
         case GGML_TYPE_Q3_0_ROCMFPX:

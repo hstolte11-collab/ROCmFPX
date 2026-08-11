@@ -700,6 +700,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) rocmfp4_dequantize_row_q4_0_fast,
         .from_float_ref           = (ggml_from_float_t) rocmfp4_quantize_row_q4_0_fast_ref,
     },
+    [GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST] = {
+        .type_name                = "q4_0_rocmfp4_ue4m4_fast",
+        .blck_size                = QK_ROCMFP4,
+        .type_size                = sizeof(block_rocmfp4_ue4m4_fast),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) rocmfp4_dequantize_row_q4_0_ue4m4_fast,
+        .from_float_ref           = (ggml_from_float_t) rocmfp4_quantize_row_q4_0_ue4m4_fast_ref,
+    },
     [GGML_TYPE_Q3_0_ROCMFPX] = {
         .type_name                = "q3_0_rocmfpx",
         .blck_size                = QK_ROCMFP3,
@@ -1508,6 +1516,10 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX:
         case GGML_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN:
             wtype = GGML_TYPE_Q4_0_ROCMFP4_FAST; break;
+        case GGML_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_FAST:
+        case GGML_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX:
+        case GGML_FTYPE_MOSTLY_Q4_0_ROCMFP4_UE4M4_STRIX_LEAN:
+            wtype = GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST; break;
         case GGML_FTYPE_MOSTLY_Q3_0_ROCMFPX:
             wtype = GGML_TYPE_Q3_0_ROCMFPX; break;
         case GGML_FTYPE_MOSTLY_Q2_0_ROCMFPX:
@@ -8019,6 +8031,9 @@ size_t ggml_quantize_chunk(
             break;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             result = rocmfp4_quantize_q4_0_fast(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix);
+            break;
+        case GGML_TYPE_Q4_0_ROCMFP4_UE4M4_FAST:
+            result = rocmfp4_quantize_q4_0_ue4m4_fast(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix);
             break;
         case GGML_TYPE_Q3_0_ROCMFPX:
             result = rocmfpx_quantize_fp3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix);
