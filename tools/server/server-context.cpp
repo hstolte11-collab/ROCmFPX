@@ -1,5 +1,7 @@
 #include "server-context.h"
 #include "server-chat.h"
+#include "server-cache-disk.h"
+#include "server-cache-disk-io.h"
 #include "server-common.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -14,18 +16,29 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-mtp-state.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <fstream>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -296,20 +309,22 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, common_speculative * spec) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        std::vector<uint8_t> state_spec;
+        common_speculative_get_state(spec, id, state_spec);
 
-        const size_t cur_size = cur_size_tgt + cur_size_dft;
+        const size_t cur_size = cur_size_tgt + cur_size_dft + state_spec.size();
 
-        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
-                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB, spec: %.3f MiB)\n",
+                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0), state_spec.size() / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, state_spec.size());
         if (cur == nullptr) {
             return false;
         }
@@ -318,14 +333,19 @@ struct server_slot {
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
+        cur->data.spec = std::move(state_spec);
 
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, common_speculative * spec) {
+        std::vector<uint8_t> state_spec;
+        bool cache_hit = false;
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, state_spec, cache_hit);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else if (cache_hit) {
+            common_speculative_set_state(spec, id, state_spec);
         }
 
         return res;
@@ -914,6 +934,15 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    struct cache_disk_entry {
+        std::string meta;
+        uint32_t n_tokens = 0;
+    };
+
+    server_cache_disk::fingerprint cache_disk_fp;
+    std::unordered_map<uint64_t, cache_disk_entry> cache_disk_index;
+    std::unordered_set<std::string> cache_disk_indexed;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -934,6 +963,598 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    bool cache_disk_enabled() const {
+        return !params_base.cache_disk_path.empty();
+    }
+
+    uint64_t cache_disk_read_limit(uint64_t hard_limit) const {
+        if (params_base.cache_disk_max_bytes <= 0) {
+            return hard_limit;
+        }
+        return std::min<uint64_t>((uint64_t) params_base.cache_disk_max_bytes, hard_limit);
+    }
+
+    static std::string cache_disk_base(const std::string & meta) {
+        return meta.substr(0, meta.size() - 5);
+    }
+
+    static std::string cache_disk_tgt(const std::string & meta) {
+        return cache_disk_base(meta) + ".bin";
+    }
+
+    static std::string cache_disk_dft(const std::string & meta) {
+        return cache_disk_base(meta) + ".dft";
+    }
+
+    static std::string cache_disk_ckpt(const std::string & meta) {
+        return cache_disk_base(meta) + ".ckpt";
+    }
+
+    static bool cache_disk_sync_file(const std::string & path) {
+#if defined(_WIN32)
+        (void) path;
+        return true;
+#else
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        const bool ok = fsync(fd) == 0;
+        close(fd);
+        return ok;
+#endif
+    }
+
+    bool cache_disk_sync_dir() const {
+#if defined(_WIN32)
+        return true;
+#else
+        const int fd = open(params_base.cache_disk_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        const bool ok = fsync(fd) == 0;
+        close(fd);
+        return ok;
+#endif
+    }
+
+    server_cache_disk::fingerprint cache_disk_make_fingerprint() const {
+        server_cache_disk::fingerprint fp;
+        fp.build = server_cache_disk::hash_string(llama_commit());
+#if !defined(_WIN32)
+        fp.build = server_cache_disk::hash_file(fp.build, "/proc/self/exe");
+#endif
+        fp.model = server_cache_disk::hash_file(fp.model, params_base.model.path);
+        fp.model = server_cache_disk::hash_u64(fp.model, llama_model_size(model_tgt));
+        fp.model = server_cache_disk::hash_u64(fp.model, llama_model_n_params(model_tgt));
+        fp.draft = server_cache_disk::hash_file(fp.draft, params_base.speculative.draft.mparams.path);
+        fp.ple = server_cache_disk::hash_file(fp.ple, params_base.path_ple);
+        for (const auto & adapter : params_base.lora_adapters) {
+            fp.lora = server_cache_disk::hash_file(fp.lora, adapter.path);
+            uint32_t scale = 0;
+            std::memcpy(&scale, &adapter.scale, sizeof(scale));
+            fp.lora = server_cache_disk::mix(fp.lora, scale);
+        }
+        auto hash_float = [](uint64_t hash, float value) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            return server_cache_disk::mix(hash, bits);
+        };
+        fp.rope = hash_float(fp.rope, params_base.rope_freq_base);
+        fp.rope = hash_float(fp.rope, params_base.rope_freq_scale);
+        fp.rope = hash_float(fp.rope, params_base.yarn_ext_factor);
+        fp.rope = hash_float(fp.rope, params_base.yarn_attn_factor);
+        fp.rope = hash_float(fp.rope, params_base.yarn_beta_fast);
+        fp.rope = hash_float(fp.rope, params_base.yarn_beta_slow);
+        fp.rope = server_cache_disk::mix(fp.rope, params_base.yarn_orig_ctx);
+        fp.profile = server_cache_disk::mix(fp.profile, params_base.ple_on_disk ? 1 : 0);
+        fp.profile = server_cache_disk::mix(fp.profile, params_base.ple_direct_io ? 1 : 0);
+        fp.profile = server_cache_disk::mix(fp.profile, params_base.ple_io_threads);
+        fp.profile = server_cache_disk::mix(fp.profile, params_base.ple_cache_mb);
+        for (const char * name : {
+                "LD_LIBRARY_PATH", "ROCM_PATH", "HIP_PATH", "QWEN4EXP_MTP_QSA",
+                "GGML_CUDA_RZ5_MMID_BF16_BLAS", "ROCBLAS_USE_HIPBLASLT" }) {
+            const char * value = std::getenv(name);
+            fp.profile = server_cache_disk::hash_u64(fp.profile, server_cache_disk::hash_string(value ? value : ""));
+        }
+        fp.n_vocab = (uint32_t) llama_vocab_n_tokens(vocab);
+        fp.n_ctx_requested = (uint32_t) params_base.n_ctx;
+        fp.n_ctx_total = (uint32_t) llama_n_ctx(ctx_tgt);
+        fp.n_ctx_seq = (uint32_t) llama_n_ctx_seq(ctx_tgt);
+        fp.cache_k = (uint32_t) params_base.cache_type_k;
+        fp.cache_v = (uint32_t) params_base.cache_type_v;
+        fp.cache_k_draft = (uint32_t) params_base.speculative.draft.cache_type_k;
+        fp.cache_v_draft = (uint32_t) params_base.speculative.draft.cache_type_v;
+        fp.swa_full = params_base.swa_full ? 1 : 0;
+        fp.spec_types = (uint32_t) server_cache_disk::hash_string(common_speculative_type_name_str(params_base.speculative.types));
+        fp.block = (uint32_t) params_base.cache_disk_block;
+        fp.seq_rm_tgt = (uint32_t) ctx_tgt_seq_rm_type;
+        fp.seq_rm_dft = (uint32_t) ctx_dft_seq_rm_type;
+        fp.mmproj = mctx ? 1 : 0;
+        fp.n_parallel = (uint32_t) params_base.n_parallel;
+        fp.kv_unified = params_base.kv_unified ? 1 : 0;
+        fp.n_max = (uint32_t) params_base.speculative.draft.n_max;
+        std::memcpy(&fp.p_min_bits, &params_base.speculative.draft.p_min, sizeof(fp.p_min_bits));
+        fp.n_ctx_checkpoints = (uint32_t) params_base.n_ctx_checkpoints;
+        fp.checkpoint_min_step = (uint32_t) params_base.checkpoint_min_step;
+        fp.build = server_cache_disk::mix(fp.build, params_base.flash_attn_type);
+        for (auto * device : params_base.devices) {
+            if (device != nullptr) {
+                fp.build = server_cache_disk::hash_u64(fp.build, server_cache_disk::hash_string(ggml_backend_dev_name(device)));
+            }
+        }
+        return fp;
+    }
+
+    void cache_disk_index_drop(const std::string & meta) {
+        for (auto it = cache_disk_index.begin(); it != cache_disk_index.end();) {
+            if (it->second.meta == meta) {
+                it = cache_disk_index.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        cache_disk_indexed.erase(meta);
+    }
+
+    void cache_disk_index_insert(const std::string & meta, const llama_tokens & tokens) {
+        const cache_disk_entry entry { meta, (uint32_t) tokens.size() };
+        for (uint64_t hash : server_cache_disk::block_hashes(tokens, params_base.cache_disk_block, cache_disk_fp.model ^ cache_disk_fp.profile)) {
+            auto it = cache_disk_index.find(hash);
+            if (it == cache_disk_index.end() || it->second.n_tokens < entry.n_tokens) {
+                cache_disk_index[hash] = entry;
+            }
+        }
+        cache_disk_indexed.insert(meta);
+    }
+
+    void cache_disk_scan() {
+        if (!cache_disk_enabled()) {
+            return;
+        }
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(params_base.cache_disk_path, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!server_cache_disk::regular_file_nofollow(it->path().string()) || it->path().extension() != ".meta") {
+                continue;
+            }
+            const std::string meta = it->path().string();
+            if (cache_disk_indexed.count(meta)) {
+                continue;
+            }
+            server_cache_disk::fingerprint fp;
+            llama_tokens tokens;
+            bool has_draft = false;
+            bool has_spec = false;
+            if (!server_cache_disk::meta_read(
+                    meta, fp, tokens, has_draft, has_spec,
+                    cache_disk_read_limit(server_cache_disk::META_READ_MAX)) || !(fp == cache_disk_fp)) {
+                continue;
+            }
+            const bool target_ok = server_cache_disk::regular_file_nofollow(cache_disk_tgt(meta));
+            const bool checkpoint_ok = server_cache_disk::regular_file_nofollow(cache_disk_ckpt(meta));
+            const bool draft_ok = !has_draft || server_cache_disk::regular_file_nofollow(cache_disk_dft(meta));
+            if (target_ok && checkpoint_ok && draft_ok && (!has_spec || !tokens.empty())) {
+                cache_disk_index_insert(meta, tokens);
+            } else {
+                cache_disk_remove_entry(meta);
+            }
+        }
+    }
+
+    std::optional<cache_disk_entry> cache_disk_lookup(const llama_tokens & tokens) {
+        cache_disk_scan();
+        const auto hashes = server_cache_disk::block_hashes(tokens, params_base.cache_disk_block, cache_disk_fp.model ^ cache_disk_fp.profile);
+        for (size_t i = hashes.size(); i-- > 0;) {
+            auto it = cache_disk_index.find(hashes[i]);
+            if (it != cache_disk_index.end()) {
+                return it->second;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool cache_disk_mtp_active() const {
+        return std::find(
+            params_base.speculative.types.begin(),
+            params_base.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+    }
+
+    bool cache_disk_mtp_state_valid(const std::vector<uint8_t> & data) const {
+        if (!cache_disk_mtp_active()) {
+            return true;
+        }
+        if (model_dft == nullptr) {
+            return false;
+        }
+        std::vector<float> pending_h;
+        return common_speculative_mtp_state::decode(data, llama_model_n_embd_out(model_dft), pending_h);
+    }
+
+    void cache_disk_reset_restore_state(server_slot & slot) {
+        slot.prompt_clear();
+        common_speculative_set_state(spec.get(), slot.id, {});
+    }
+
+    int cache_disk_restore(server_slot & slot, const llama_tokens & request, int n_keep_memory) {
+        if (!cache_disk_enabled()) {
+            return 0;
+        }
+        server_cache_disk::file_lock namespace_lock(params_base.cache_disk_path);
+        if (!namespace_lock.valid()) {
+            SLT_WRN(slot, "%s", "disk cache namespace is busy, falling back to prompt processing\n");
+            return 0;
+        }
+        const auto entry = cache_disk_lookup(request);
+        if (!entry) {
+            return 0;
+        }
+        if (!server_cache_disk::regular_file_nofollow(cache_disk_tgt(entry->meta)) ||
+                !server_cache_disk::regular_file_nofollow(cache_disk_ckpt(entry->meta))) {
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+
+        server_cache_disk::fingerprint fp;
+        llama_tokens saved;
+        bool has_draft = false;
+        bool has_spec = false;
+        if (!server_cache_disk::meta_read(
+                entry->meta, fp, saved, has_draft, has_spec,
+                cache_disk_read_limit(server_cache_disk::META_READ_MAX))) {
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+        if (has_draft && !server_cache_disk::regular_file_nofollow(cache_disk_dft(entry->meta))) {
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+        if (!(fp == cache_disk_fp) || has_draft != (ctx_dft != nullptr) || (cache_disk_mtp_active() && !has_spec)) {
+            cache_disk_index_drop(entry->meta);
+            return 0;
+        }
+
+        const size_t limit = std::min(saved.size(), request.size());
+        size_t common = 0;
+        while (common < limit && saved[common] == request[common]) {
+            ++common;
+        }
+        int n_keep = (int) (common - common % (size_t) params_base.cache_disk_block);
+        if (common == saved.size()) {
+            n_keep = (int) saved.size();
+        }
+        if (n_keep < n_keep_memory + params_base.cache_disk_block) {
+            return 0;
+        }
+
+        std::vector<uint8_t> current_spec;
+        std::list<common_prompt_checkpoint> checkpoints;
+        if (!server_cache_disk::checkpoint_read(
+                cache_disk_ckpt(entry->meta), current_spec, checkpoints,
+                cache_disk_read_limit(server_cache_disk::CHECKPOINT_READ_MAX)) ||
+                (has_spec && !cache_disk_mtp_state_valid(current_spec))) {
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+
+        const bool needs_truncation = n_keep < (int) saved.size();
+        const bool needs_checkpoint_first = needs_truncation && (
+            has_spec ||
+            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
+        const common_prompt_checkpoint * restore_checkpoint = nullptr;
+        if (needs_checkpoint_first) {
+            const auto plan = server_cache_disk::select_checkpoint_plan(
+                checkpoints,
+                n_keep,
+                n_keep_memory,
+                params_base.cache_disk_block,
+                ctx_dft != nullptr,
+                has_spec);
+            if (!plan || (cache_disk_mtp_active() && !cache_disk_mtp_state_valid(plan->checkpoint->data_spec))) {
+                SLT_WRN(slot, "disk cache partial restore has no usable target/draft/spec checkpoint (saved = %zu, common = %zu, n_keep = %d)\n",
+                    saved.size(), common, n_keep);
+                return 0;
+            }
+            restore_checkpoint = plan->checkpoint;
+            n_keep = (int) plan->n_restore;
+        }
+
+        cache_disk_reset_restore_state(slot);
+        llama_tokens loaded_tgt(slot.n_ctx);
+        size_t count_tgt = 0;
+        const size_t read_tgt = llama_state_seq_load_file(
+            ctx_tgt, cache_disk_tgt(entry->meta).c_str(), slot.id, loaded_tgt.data(), loaded_tgt.size(), &count_tgt);
+        if (read_tgt == 0 || count_tgt != saved.size()) {
+            cache_disk_reset_restore_state(slot);
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+        loaded_tgt.resize(count_tgt);
+        if (loaded_tgt != saved) {
+            cache_disk_reset_restore_state(slot);
+            cache_disk_remove_entry(entry->meta);
+            return 0;
+        }
+
+        if (ctx_dft != nullptr) {
+            llama_tokens loaded_dft(slot.n_ctx);
+            size_t count_dft = 0;
+            const size_t read_dft = llama_state_seq_load_file(
+                ctx_dft, cache_disk_dft(entry->meta).c_str(), slot.id, loaded_dft.data(), loaded_dft.size(), &count_dft);
+            if (read_dft == 0 || count_dft != saved.size()) {
+                cache_disk_reset_restore_state(slot);
+                cache_disk_remove_entry(entry->meta);
+                return 0;
+            }
+            loaded_dft.resize(count_dft);
+            if (loaded_dft != saved) {
+                cache_disk_reset_restore_state(slot);
+                cache_disk_remove_entry(entry->meta);
+                return 0;
+            }
+        }
+
+        slot.prompt.tokens.insert(loaded_tgt);
+        if (restore_checkpoint != nullptr) {
+            const size_t n_tgt = llama_state_seq_set_data_ext(
+                ctx_tgt, restore_checkpoint->data_tgt.data(), restore_checkpoint->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const size_t n_dft = ctx_dft ? llama_state_seq_set_data_ext(
+                ctx_dft, restore_checkpoint->data_dft.data(), restore_checkpoint->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+            if (n_tgt != restore_checkpoint->data_tgt.size() ||
+                    (ctx_dft && n_dft != restore_checkpoint->data_dft.size())) {
+                cache_disk_reset_restore_state(slot);
+                cache_disk_remove_entry(entry->meta);
+                return 0;
+            }
+            common_speculative_set_state(spec.get(), slot.id, restore_checkpoint->data_spec);
+        } else {
+            common_speculative_set_state(spec.get(), slot.id, current_spec);
+        }
+
+        if (n_keep < (int) saved.size()) {
+            bool removed = llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, n_keep, -1);
+            if (removed && ctx_dft != nullptr) {
+                removed = llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, n_keep, -1);
+            }
+            if (!removed) {
+                SLT_WRN(slot, "disk cache sequence truncation rejected at n_keep = %d\n", n_keep);
+                cache_disk_reset_restore_state(slot);
+                return 0;
+            }
+            slot.prompt.tokens.keep_first(n_keep);
+        }
+        if (n_keep > 0 && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) == -1) {
+            cache_disk_reset_restore_state(slot);
+            return 0;
+        }
+
+        slot.prompt.checkpoints = std::move(checkpoints);
+        const llama_pos pos_next = slot.prompt.tokens.pos_next();
+        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
+            if (it->n_tokens > n_keep || it->pos_max > pos_next) {
+                it = slot.prompt.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        std::error_code ec;
+        const auto now = std::filesystem::file_time_type::clock::now();
+        std::filesystem::last_write_time(cache_disk_tgt(entry->meta), now, ec);
+        if (ctx_dft) {
+            std::filesystem::last_write_time(cache_disk_dft(entry->meta), now, ec);
+        }
+        std::filesystem::last_write_time(cache_disk_ckpt(entry->meta), now, ec);
+        std::filesystem::last_write_time(entry->meta, now, ec);
+        SLT_INF(slot, "restored %d prompt tokens from disk cache\n", n_keep);
+        return n_keep;
+    }
+
+    void cache_disk_remove_entry(const std::string & meta) {
+        std::error_code ec;
+        std::filesystem::remove(cache_disk_tgt(meta), ec);
+        std::filesystem::remove(cache_disk_dft(meta), ec);
+        std::filesystem::remove(cache_disk_ckpt(meta), ec);
+        std::filesystem::remove(meta, ec);
+        cache_disk_index_drop(meta);
+    }
+
+    void cache_disk_cleanup_temps() {
+        if (!cache_disk_enabled()) {
+            return;
+        }
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(params_base.cache_disk_path, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto & path = it->path();
+            const std::string name = path.filename().string();
+            if (name.rfind(".tmp-", 0) == 0) {
+                std::filesystem::remove(path, ec);
+                ec.clear();
+                continue;
+            }
+            const std::string ext = path.extension().string();
+            if (name.rfind("cache-", 0) == 0 && (ext == ".bin" || ext == ".dft" || ext == ".ckpt")) {
+                auto meta = path;
+                meta.replace_extension(".meta");
+                if (!std::filesystem::is_regular_file(meta, ec) || ec) {
+                    ec.clear();
+                    std::filesystem::remove(path, ec);
+                    ec.clear();
+                }
+            }
+        }
+    }
+
+    void cache_disk_enforce_limit() {
+        if (!cache_disk_enabled() || params_base.cache_disk_max_bytes <= 0) {
+            return;
+        }
+        struct unit {
+            std::string meta;
+            uintmax_t size = 0;
+            std::filesystem::file_time_type time;
+        };
+        std::vector<unit> units;
+        uintmax_t total = 0;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(params_base.cache_disk_path, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (!server_cache_disk::regular_file_nofollow(it->path().string()) || it->path().extension() != ".meta") {
+                continue;
+            }
+            unit value;
+            value.meta = it->path().string();
+            for (const std::string & path : { value.meta, cache_disk_tgt(value.meta), cache_disk_dft(value.meta), cache_disk_ckpt(value.meta) }) {
+                if (server_cache_disk::regular_file_nofollow(path)) {
+                    value.size += std::filesystem::file_size(path, fec);
+                }
+                fec.clear();
+            }
+            value.time = std::filesystem::last_write_time(value.meta, fec);
+            if (!fec) {
+                total += value.size;
+                units.push_back(std::move(value));
+            }
+        }
+        std::sort(units.begin(), units.end(), [](const unit & a, const unit & b) { return a.time < b.time; });
+        for (const auto & value : units) {
+            if (total <= (uintmax_t) params_base.cache_disk_max_bytes) {
+                break;
+            }
+            cache_disk_remove_entry(value.meta);
+            total -= std::min(total, value.size);
+        }
+    }
+
+    bool cache_disk_save(server_slot & slot) {
+        if (!cache_disk_enabled() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd) {
+            return false;
+        }
+        server_cache_disk::file_lock namespace_lock(params_base.cache_disk_path);
+        if (!namespace_lock.valid()) {
+            SLT_WRN(slot, "%s", "disk cache namespace is busy, skipping save\n");
+            return false;
+        }
+        const llama_tokens tokens = slot.prompt.tokens.get_text_tokens();
+        if ((int) tokens.size() < params_base.cache_disk_block) {
+            return false;
+        }
+        const auto hashes = server_cache_disk::block_hashes(
+            tokens, params_base.cache_disk_block, cache_disk_fp.model ^ cache_disk_fp.profile);
+        if (hashes.empty()) {
+            return false;
+        }
+
+        std::vector<uint8_t> state_spec;
+        const bool has_spec = common_speculative_get_state(spec.get(), slot.id, state_spec);
+        if (cache_disk_mtp_active() && (!has_spec || !cache_disk_mtp_state_valid(state_spec))) {
+            SLT_WRN(slot, "%s", "disk cache skipped: MTP state unavailable\n");
+            return false;
+        }
+        const bool has_draft = ctx_dft != nullptr;
+
+        const std::string stem = string_format(
+            "cache-%016" PRIx64 "-%016" PRIx64 "-%016" PRIx64 "-%zu",
+            cache_disk_fp.model, cache_disk_fp.profile, hashes.back(), tokens.size());
+        const std::string final_meta = params_base.cache_disk_path + stem + ".meta";
+        const std::string final_tgt = cache_disk_tgt(final_meta);
+        const std::string final_dft = cache_disk_dft(final_meta);
+        const std::string final_ckpt = cache_disk_ckpt(final_meta);
+
+        server_cache_disk::fingerprint existing_fp;
+        llama_tokens existing_tokens;
+        bool existing_draft = false;
+        bool existing_spec = false;
+        std::vector<uint8_t> existing_current_spec;
+        std::list<common_prompt_checkpoint> existing_checkpoints;
+        std::error_code ec;
+        const bool existing_complete =
+            std::filesystem::is_regular_file(final_meta, ec) && !ec &&
+            std::filesystem::is_regular_file(final_tgt, ec) && !ec &&
+            std::filesystem::is_regular_file(final_ckpt, ec) && !ec &&
+            (!has_draft || (std::filesystem::is_regular_file(final_dft, ec) && !ec)) &&
+            server_cache_disk::meta_read(
+                final_meta, existing_fp, existing_tokens, existing_draft, existing_spec,
+                cache_disk_read_limit(server_cache_disk::META_READ_MAX)) &&
+            existing_fp == cache_disk_fp && existing_tokens == tokens && existing_draft == has_draft && existing_spec == has_spec &&
+            server_cache_disk::checkpoint_read(
+                final_ckpt, existing_current_spec, existing_checkpoints,
+                cache_disk_read_limit(server_cache_disk::CHECKPOINT_READ_MAX));
+        if (existing_complete) {
+            cache_disk_index_insert(final_meta, tokens);
+            return true;
+        }
+        cache_disk_remove_entry(final_meta);
+
+        static std::atomic<uint64_t> nonce { 0 };
+#if defined(_WIN32)
+        const uint64_t pid = 0;
+#else
+        const uint64_t pid = (uint64_t) getpid();
+#endif
+        const std::string temp = params_base.cache_disk_path + ".tmp-" + std::to_string(pid) + "-" + std::to_string(nonce.fetch_add(1));
+        const std::string temp_tgt = temp + ".bin";
+        const std::string temp_dft = temp + ".dft";
+        const std::string temp_ckpt = temp + ".ckpt";
+        const std::string temp_meta = temp + ".meta";
+        auto cleanup = [&]() {
+            std::error_code cleanup_ec;
+            for (const std::string & path : { temp_tgt, temp_dft, temp_ckpt, temp_meta }) {
+                std::filesystem::remove(path, cleanup_ec);
+                cleanup_ec.clear();
+            }
+        };
+
+        const size_t written_tgt = llama_state_seq_save_file(
+            ctx_tgt, temp_tgt.c_str(), slot.id, tokens.data(), tokens.size());
+        const size_t written_dft = ctx_dft ? llama_state_seq_save_file(
+            ctx_dft, temp_dft.c_str(), slot.id, tokens.data(), tokens.size()) : 1;
+        if (written_tgt == 0 || written_dft == 0 ||
+                !server_cache_disk::checkpoint_write(temp_ckpt, state_spec, slot.prompt.checkpoints) ||
+                !server_cache_disk::meta_write(temp_meta, cache_disk_fp, tokens, has_draft, has_spec) ||
+                !cache_disk_sync_file(temp_tgt) || (has_draft && !cache_disk_sync_file(temp_dft)) ||
+                !cache_disk_sync_file(temp_ckpt) || !cache_disk_sync_file(temp_meta)) {
+            cleanup();
+            return false;
+        }
+
+        std::filesystem::rename(temp_tgt, final_tgt, ec);
+        if (ec) {
+            cleanup();
+            return false;
+        }
+        if (has_draft) {
+            std::filesystem::rename(temp_dft, final_dft, ec);
+            if (ec) {
+                cache_disk_remove_entry(final_meta);
+                cleanup();
+                return false;
+            }
+        }
+        std::filesystem::rename(temp_ckpt, final_ckpt, ec);
+        if (ec) {
+            cache_disk_remove_entry(final_meta);
+            cleanup();
+            return false;
+        }
+        std::filesystem::rename(temp_meta, final_meta, ec);
+        if (ec || !cache_disk_sync_dir()) {
+            cache_disk_remove_entry(final_meta);
+            cleanup();
+            return false;
+        }
+
+        cache_disk_index_insert(final_meta, tokens);
+        cache_disk_enforce_limit();
+        SRV_INF("saved %zu prompt tokens to disk cache (target = %zu bytes, draft = %zu bytes, spec = %zu bytes)\n",
+            tokens.size(), written_tgt, has_draft ? written_dft : 0, state_spec.size());
+        return true;
+    }
 
     void destroy() {
         spec.reset();
@@ -1271,6 +1892,28 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        if (cache_disk_enabled()) {
+            if (!server_cache_disk::directory_is_secure(params_base.cache_disk_path)) {
+                SRV_ERR("disk prompt cache directory must be owned by the service user and not group/world writable: '%s'\n",
+                    params_base.cache_disk_path.c_str());
+                return false;
+            }
+            cache_disk_fp = cache_disk_make_fingerprint();
+            cache_disk_index.clear();
+            cache_disk_indexed.clear();
+            server_cache_disk::file_lock namespace_lock(params_base.cache_disk_path);
+            if (namespace_lock.valid()) {
+                cache_disk_cleanup_temps();
+                cache_disk_scan();
+                cache_disk_enforce_limit();
+            } else {
+                SRV_WRN("%s", "disk prompt cache namespace is busy; startup scan deferred\n");
+            }
+            SRV_INF("disk prompt cache enabled at '%s' (block = %d, max = %.3f MiB)\n",
+                params_base.cache_disk_path.c_str(), params_base.cache_disk_block,
+                params_base.cache_disk_max_bytes / (1024.0 * 1024.0));
+        }
+
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
@@ -1300,6 +1943,11 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                server_slot * released = get_slot_by_id(id_slot);
+                if (released != nullptr && !released->prompt.tokens.empty() &&
+                        (!released->task_prev || are_lora_equal(released->lora, params_base.lora_adapters))) {
+                    cache_disk_save(*released);
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1633,9 +2281,9 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                ret->prompt_save(*prompt_cache, spec.get());
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!ret->prompt_load(*prompt_cache, task.tokens, spec.get())) {
                     ret->prompt_clear();
                 }
 
@@ -2411,7 +3059,7 @@ private:
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                if (slot.prompt_save(*prompt_cache)) {
+                                if (slot.prompt_save(*prompt_cache, spec.get())) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();
                                 }
@@ -3190,6 +3838,11 @@ private:
                             if (slot.task->params.cache_prompt) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                if (cache_disk_enabled() && !input_tokens.has_mtmd && slot.alora_invocation_start <= 0) {
+                                    cache_disk_restore(slot, input_tokens.get_text_tokens(), n_past);
+                                    n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                }
 
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {

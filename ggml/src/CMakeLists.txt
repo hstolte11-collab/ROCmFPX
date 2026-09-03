@@ -205,6 +205,9 @@ add_library(ggml-base
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c
+            ggml-rocmfp3-ple.c
+            ggml-rocmfp4-v2-f1.c
+            ggml-rocmfp4-v2-f1.h
             ggml-quants.h
             gguf.cpp)
 

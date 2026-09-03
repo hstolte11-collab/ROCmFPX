@@ -5,6 +5,8 @@
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-rocmfp3-ple.h"
+#include "ggml-rocmfp4-v2-f1.h"
 
 #include <math.h>
 #include <string.h>
@@ -5536,6 +5538,34 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
+            } break;
+        case GGML_TYPE_Q3_PLE_UE4M4_G16:
+        case GGML_TYPE_Q3_PLE_K160_UE4M4:
+            {
+                // Three-bit codes fill their complete domain and UE4M4 accepts every metadata byte.
+                GGML_UNUSED(data);
+                GGML_UNUSED(nb);
+            } break;
+        case GGML_TYPE_Q3_PLE_K160_RZ_S3:
+            {
+                const block_q3_ple_k160_rz_s3 * blocks = (const block_q3_ple_k160_rz_s3 *) data;
+                for (size_t block = 0; block < nb; ++block) {
+                    for (size_t group = 0; group < sizeof(blocks[block].scales); ++group) {
+                        float scale;
+                        if (ggml_rocmfp3_ple_ue4m3_decode(blocks[block].scales[group] & UINT8_C(0x7f), &scale) != GGML_ROCMFP3_PLE_OK) {
+                            return false;
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_Q4_RZ5_FAST:
+        case GGML_TYPE_Q4_UE4M4_FAST:
+            {
+                ggml_rocmfp4_v2_f1_format format;
+                if (ggml_rocmfp4_v2_f1_format_from_ggml_type(type, &format) != GGML_ROCMFP4_V2_F1_OK ||
+                        ggml_rocmfp4_v2_f1_validate_serialized(format, data, nbytes) != GGML_ROCMFP4_V2_F1_OK) {
+                    return false;
+                }
             } break;
         case GGML_TYPE_Q4_0:
             {

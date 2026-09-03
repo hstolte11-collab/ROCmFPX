@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-rocmfp3-ple.h"
 #include "gguf.h"
 
 #include <cinttypes>
@@ -725,6 +726,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: tensor '%s' of type %d (%s) has %" PRId64 " elements per row, "
                     "not a multiple of block size (%" PRId64 ")\n",
                     __func__, info.t.name, (int) info.t.type, ggml_type_name(info.t.type), info.t.ne[0], blck_size);
+                ok = false;
+                break;
+            }
+            if ((info.t.type == GGML_TYPE_Q3_PLE_UE4M4_G16 ||
+                 info.t.type == GGML_TYPE_Q3_PLE_K160_UE4M4 ||
+                 info.t.type == GGML_TYPE_Q3_PLE_K160_RZ_S3) &&
+                    !ggml_rocmfp3_ple_validate_row_width(info.t.type, info.t.ne[0])) {
+                GGML_LOG_ERROR("%s: tensor '%s' of type %d (%s) has invalid PLE row width %" PRId64 "\n",
+                    __func__, info.t.name, (int) info.t.type, ggml_type_name(info.t.type), info.t.ne[0]);
                 ok = false;
                 break;
             }

@@ -532,6 +532,56 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_task13_fast(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+
+    constexpr int qi = QI_Q4_RZ5_FAST;
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_Q4_RZ5_FAST);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx = txi / qi;
+    const int kqsx = txi % qi;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const ggml_rocmfp4_v2_f1_fast_block * bxi =
+            (const ggml_rocmfp4_v2_f1_fast_block *) x + kbx0 + i*stride + kbx;
+        const int packed = task13_get_qs_i32(bxi->codes, kqsx);
+        const int2 values = task13_expand_nibbles_i8(
+            packed, type == GGML_TYPE_Q4_RZ5_FAST, (bxi->metadata & 0x80) != 0);
+        const int k0 = kbx * (2 * qi) + kqsx;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0]      = values.x;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + qi] = values.y;
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / qi;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const ggml_rocmfp4_v2_f1_fast_block * bxi =
+            (const ggml_rocmfp4_v2_f1_fast_block *) x + kbx0 + i*stride + kbxd;
+        const float d = type == GGML_TYPE_Q4_RZ5_FAST
+            ? task13_ue4m3_to_f32(bxi->metadata)
+            : task13_ue4m4_to_f32(bxi->metadata);
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = d;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_K(

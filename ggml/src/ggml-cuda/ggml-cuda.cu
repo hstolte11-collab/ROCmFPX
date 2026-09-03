@@ -27,6 +27,9 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#if defined(GGML_USE_HIP)
+#include "ggml-cuda/rocmfp3-ple.cuh"
+#endif
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -5147,6 +5150,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q4_RZ5_FAST:
+                    case GGML_TYPE_Q4_UE4M4_FAST:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
                     case GGML_TYPE_Q2_K:
@@ -5186,6 +5191,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q4_RZ5_FAST:
+                    case GGML_TYPE_Q4_UE4M4_FAST:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_Q4_K:
@@ -5200,6 +5207,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ4_XS:
                         return true;
+#if defined(GGML_USE_HIP)
+                    case GGML_TYPE_Q3_PLE_UE4M4_G16:
+                    case GGML_TYPE_Q3_PLE_K160_UE4M4:
+                    case GGML_TYPE_Q3_PLE_K160_RZ_S3:
+                        return op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
+                            ggml_cuda_q3_ple_get_rows_route(op->src[0]->type, op->src[0]->ne[0]) != GGML_CUDA_Q3_PLE_GET_ROWS_NONE;
+#endif
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
                         // 32-value sub-blocks, the row size does not guarantee

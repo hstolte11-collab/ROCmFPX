@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "ggml-quants.h"
 #include "quants.h"
+#include "../ggml-rocmfp4-v2-f1.h"
 
 #include "arch-fallback.h"
 
@@ -21,6 +22,62 @@
 #define GROUP_MAX_EPS_IQ1_S 1e-12f
 
 #define UNUSED GGML_UNUSED
+
+static const int8_t task13_c10[16] = {0, 1, 2, 3, 4, 6, 8, 10, 0, -1, -2, -3, -4, -6, -8, -10};
+static const int8_t task13_rz5_positive[16] = {0, 1, 2, 3, 4, 6, 8, 10, 5, -1, -2, -3, -4, -6, -8, -10};
+static const int8_t task13_rz5_negative[16] = {0, 1, 2, 3, 4, 6, 8, 10, -5, -1, -2, -3, -4, -6, -8, -10};
+
+static inline float task13_ue4m3_scale(uint8_t raw) {
+    raw &= 0x7f;
+    const int exp = raw >> 3;
+    const int man = raw & 7;
+    return exp == 0 ? ldexpf((float) man, -10) : ldexpf((float) (8 + man), exp - 11);
+}
+
+static inline float task13_ue4m4_scale(uint8_t raw) {
+    const int exp = raw >> 4;
+    const int man = raw & 15;
+    return exp == 0 ? ldexpf((float) man, -11) : ldexpf((float) (16 + man), exp - 12);
+}
+
+static void ggml_vec_dot_q4_task13_fast_q8_0(
+        ggml_rocmfp4_v2_f1_format format,
+        int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx,
+        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    assert(n % GGML_ROCMFP4_V2_F1_BLOCK_WEIGHTS == 0);
+    const ggml_rocmfp4_v2_f1_fast_block * x = vx;
+    const block_q8_0 * y = vy;
+    const int nb = n / GGML_ROCMFP4_V2_F1_BLOCK_WEIGHTS;
+    float sum = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const bool rz5 = format == GGML_ROCMFP4_V2_F1_Q4_RZ5_FAST;
+        const float scale = rz5 ? task13_ue4m3_scale(x[ib].metadata) : task13_ue4m4_scale(x[ib].metadata);
+        const int8_t * table = rz5
+            ? ((x[ib].metadata & 0x80) ? task13_rz5_negative : task13_rz5_positive)
+            : task13_c10;
+        int dot = 0;
+        for (int j = 0; j < GGML_ROCMFP4_V2_F1_CODE_BYTES; ++j) {
+            dot += table[x[ib].codes[j] & 0x0f] * y[ib].qs[j];
+            dot += table[x[ib].codes[j] >> 4] * y[ib].qs[j + GGML_ROCMFP4_V2_F1_CODE_BYTES];
+        }
+        sum += scale * GGML_CPU_FP16_TO_FP32(y[ib].d) * dot;
+    }
+    *s = sum;
+}
+
+void ggml_vec_dot_q4_rz5_fast_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_q4_task13_fast_q8_0(GGML_ROCMFP4_V2_F1_Q4_RZ5_FAST, n, s, bs, vx, bx, vy, by, nrc);
+}
+
+void ggml_vec_dot_q4_ue4m4_fast_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_q4_task13_fast_q8_0(GGML_ROCMFP4_V2_F1_Q4_UE4M4_FAST, n, s, bs, vx, bx, vy, by, nrc);
+}
 
 void quantize_row_q1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q1_0_ref(x, y, k);

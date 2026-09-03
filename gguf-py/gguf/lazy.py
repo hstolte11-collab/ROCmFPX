@@ -1,7 +1,11 @@
 from __future__ import annotations
 from abc import ABC, ABCMeta, abstractmethod
 
+import hashlib
+import json
 import logging
+import math
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -291,3 +295,127 @@ class LazyChunkedTensor:
             written += chunk.nbytes
             del chunk
         assert written == self.nbytes, f"chunked tensor wrote {written} bytes, expected {self.nbytes}"
+
+
+class LazyRawChunkedTensor(LazyChunkedTensor):
+    """Verified pre-quantized rows copied without requantization."""
+
+    def __init__(self, chunks: list[Callable[[], np.ndarray]], shape: tuple[int, ...], qtype: Any):
+        super().__init__(chunks, shape, np.uint8)
+        self._raw_qtype = qtype
+
+    @classmethod
+    def from_manifest(cls, manifest_path: Path, *, qtype: Any, expected_shape: tuple[int, ...]):
+        from .quants import quant_shape_to_byte_shape
+
+        manifest_path = Path(manifest_path).resolve()
+
+        def reject_duplicates(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f"duplicate manifest key {key!r}")
+                result[key] = value
+            return result
+
+        with manifest_path.open("r", encoding="utf-8") as handle:
+            manifest = json.load(handle, object_pairs_hook=reject_duplicates)
+        wire = manifest.get("wire")
+        parts = manifest.get("parts")
+        final = manifest.get("final")
+        task9_identity = (
+            manifest.get("schema") == "task9-rzs3-materialized-payload-v1"
+            and manifest.get("status") == "PASS_FINAL_CPU_MATERIALIZED_RZS3_PAYLOAD"
+            and qtype.value == 111
+        )
+        task12_identity = (
+            manifest.get("schema") == "task12-private-raw-payload-v1"
+            and manifest.get("status") == "PASS_FINAL_CPU_MATERIALIZED_PRIVATE_PAYLOAD"
+            and qtype.value in (8, 69, 71, 111)
+        )
+        from .constants import GGML_QUANT_SIZES
+        block_values, bytes_per_block = GGML_QUANT_SIZES[qtype]
+        if (
+            not (task9_identity or task12_identity)
+            or not isinstance(wire, dict)
+            or wire.get("ggml_type_id") != qtype.value
+            or wire.get("ggml_type_name") != qtype.name.lower()
+            or wire.get("block_values") != block_values
+            or wire.get("bytes_per_block") != bytes_per_block
+            or not isinstance(parts, list)
+            or not parts
+            or not isinstance(final, dict)
+        ):
+            raise ValueError("raw chunk manifest identity")
+        byte_shape = tuple(quant_shape_to_byte_shape(expected_shape, qtype))
+        if len(byte_shape) < 2:
+            raise ValueError("raw chunk expected shape")
+        row_bytes = byte_shape[-1]
+        expected_rows = math.prod(byte_shape[:-1])
+
+        root = manifest_path.parent
+        row_start = 0
+        total_bytes = 0
+        chunks: list[Callable[[], np.ndarray]] = []
+        for shard_id, part in enumerate(parts):
+            rows = part.get("rows")
+            output_bytes = part.get("output_bytes")
+            expected_hash = part.get("output_sha256")
+            relative = part.get("path")
+            if (
+                part.get("shard_id") != shard_id
+                or type(rows) is not int
+                or rows <= 0
+                or output_bytes != rows * row_bytes
+                or part.get("global_row_start") != row_start
+                or part.get("global_row_end") != row_start + rows
+                or not isinstance(expected_hash, str)
+                or len(expected_hash) != 64
+                or not isinstance(relative, str)
+                or not relative
+                or Path(relative).is_absolute()
+            ):
+                raise ValueError(f"raw chunk part record {shard_id}")
+            path = (root / relative).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(f"raw chunk path escape {shard_id}") from exc
+            if not path.is_file() or path.stat().st_size != output_bytes:
+                raise ValueError(f"raw chunk part geometry {shard_id}")
+
+            def load_part(
+                path: Path = path,
+                output_bytes: int = output_bytes,
+                expected_hash: str = expected_hash,
+                rows: int = rows,
+                shard_id: int = shard_id,
+            ) -> np.ndarray:
+                if not path.is_file() or path.stat().st_size != output_bytes:
+                    raise ValueError(f"raw chunk part geometry changed {shard_id}")
+                payload = path.read_bytes()
+                if hashlib.sha256(payload).hexdigest() != expected_hash:
+                    raise ValueError(f"raw chunk part hash {shard_id}")
+                return np.frombuffer(payload, dtype=np.uint8).reshape(rows, row_bytes)
+
+            chunks.append(load_part)
+            row_start += rows
+            total_bytes += output_bytes
+        if (
+            row_start != expected_rows
+            or math.prod(byte_shape[:-1]) != row_start
+            or math.prod(byte_shape) != total_bytes
+            or final.get("padded_bytes") != total_bytes
+            or type(final.get("active_bytes")) is not int
+            or not 0 < final["active_bytes"] <= total_bytes
+        ):
+            raise ValueError("raw chunk total geometry")
+        return cls(chunks, byte_shape, qtype)
+
+    def quantize(self, qtype: Any) -> LazyRawChunkedTensor:
+        if qtype != self._raw_qtype:
+            raise ValueError(f"pre-quantized tensor is {self._raw_qtype.name}, not {qtype.name}")
+        return self
+
+    def byteswap(self, inplace: bool = False) -> LazyRawChunkedTensor:
+        return self

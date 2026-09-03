@@ -274,6 +274,30 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
 
+    {
+        common_params cache_params;
+        argv = {"binary_name", "--cache-disk", ".", "--cache-disk-max", "32768", "--cache-disk-block", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_SERVER));
+        assert(!cache_params.cache_disk_path.empty());
+        assert(cache_params.cache_disk_path.back() == DIRECTORY_SEPARATOR);
+        assert(cache_params.cache_disk_max_bytes == (int64_t) 32768 * 1024 * 1024);
+        assert(cache_params.cache_disk_block == 512);
+
+        argv = {"binary_name", "--cache-disk-max", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_SERVER));
+
+        argv = {"binary_name", "--cache-disk-block", "0"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
+        common_params ple_params;
+        argv = {"binary_name", "--model-ple", "ple.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ple_params, LLAMA_EXAMPLE_SERVER));
+        assert(ple_params.path_ple == "ple.gguf");
+        assert(ple_params.ple_on_disk);
+    }
+
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);

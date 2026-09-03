@@ -209,6 +209,20 @@ struct tensor_metadata {
     bool            requires_imatrix;
 };
 
+static bool tensor_type_override(const quantize_state_impl & qs, const ggml_tensor * tensor, ggml_type & type) {
+    if (qs.params->only_copy || ggml_n_dims(tensor) < 2 || qs.tensor_type_patterns.empty()) {
+        return false;
+    }
+    const std::string tensor_name(tensor->name);
+    for (const auto & [pattern, qtype] : qs.tensor_type_patterns) {
+        if (std::regex_search(tensor_name, pattern)) {
+            type = qtype;
+            return true;
+        }
+    }
+    return false;
+}
+
 //
 // dequantization
 //
@@ -681,22 +695,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
 // outer wrapper: determine the ggml_type that this tensor should be quantized to
 static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
+    ggml_type manual_type = default_type;
+    const bool manual = tensor_type_override(qs, tensor, manual_type);
+
+    if (!manual && !tensor_allows_quantization(params, qs.model.arch, tensor)) {
         return tensor->type;
     }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == tensor_category::TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
-        bool named = false;
-        if (std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0) {
-            const std::string tensor_name(tensor->name);
-            for (const auto & [pattern, qtype] : qs.tensor_type_patterns) {
-                if (std::regex_search(tensor_name, pattern)) {
-                    named = true;
-                    break;
-                }
-            }
-        }
+        const bool named = manual && std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0;
         if (!named) {
             return params->token_embedding_type;
         }
@@ -710,19 +718,12 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_mod
     // get more optimal quantization type based on the tensor shape, layer, etc.
     if (ggml_is_quantized(default_type)) {
         // if the user provided tensor types - use those
-        bool manual = false;
-        if (!qs.tensor_type_patterns.empty()) {
+        if (manual) {
             const std::string tensor_name(tensor->name);
-            for (const auto & [pattern, qtype] : qs.tensor_type_patterns) {
-                if (std::regex_search(tensor_name, pattern)) {
-                    if (qtype != new_type) {
-                        LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
-                                       __func__, tensor_name.c_str(), ggml_type_name(new_type), ggml_type_name(qtype));
-                        new_type = qtype;
-                    }
-                    manual = true;
-                    break;
-                }
+            if (manual_type != new_type) {
+                LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
+                               __func__, tensor_name.c_str(), ggml_type_name(new_type), ggml_type_name(manual_type));
+                new_type = manual_type;
             }
         }
 
@@ -1085,6 +1086,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        if (!metadata[i].allows_quantization) {
+            ggml_type manual_type = default_type;
+            metadata[i].allows_quantization = tensor_type_override(qs, tensor, manual_type);
+        }
 
         if (metadata[i].allows_quantization) {
             metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);

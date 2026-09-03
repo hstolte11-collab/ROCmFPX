@@ -2907,6 +2907,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP_EXP,
         MODEL_TENSOR.FFN_GATE_EXP,
         MODEL_TENSOR.FFN_GATE_UP_EXP,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
         MODEL_TENSOR.PER_LAYER_TOKEN_EMBD,
         MODEL_TENSOR.PLE_KEY,
         MODEL_TENSOR.PLE_VALUE,
@@ -5511,6 +5514,11 @@ class GGMLQuantizationType(IntEnum):
     NVFP4   = 40
     Q1_0    = 41
     Q2_0    = 42
+    Q4_RZ5_FAST   = 69
+    Q4_UE4M4_FAST = 71
+    Q3_PLE_UE4M4_G16  = 109
+    Q3_PLE_K160_UE4M4 = 110
+    Q3_PLE_K160_RZ_S3 = 111
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -5703,6 +5711,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+    GGMLQuantizationType.Q4_RZ5_FAST:   (32, 17),
+    GGMLQuantizationType.Q4_UE4M4_FAST: (32, 17),
+    GGMLQuantizationType.Q3_PLE_UE4M4_G16:  (32, 14),
+    GGMLQuantizationType.Q3_PLE_K160_UE4M4: (160, 70),
+    GGMLQuantizationType.Q3_PLE_K160_RZ_S3: (160, 70),
 }
 
 

@@ -2436,7 +2436,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_qwen =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                     arch == LLM_ARCH_BAILINGMOE3);
+                     arch == LLM_ARCH_BAILINGMOE3 ||
+                     (arch == LLM_ARCH_QWEN4EXP && !llama_model_qwen4exp_mtp_qsa_enabled()));
+
+                const bool mtp_qwen4exp_qsa = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                    arch == LLM_ARCH_QWEN4EXP && llama_model_qwen4exp_mtp_qsa_enabled();
 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
@@ -2471,18 +2475,24 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
-                        filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
-                        };
-                        filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
-                        };
-
-                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
+                        if (mtp_qwen4exp_qsa) {
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t) { return false; };
+                        } else {
+                            filter_attn = [&](uint32_t il) {
                                 return il < hparams.n_layer() && !hparams.is_recr(il);
                             };
+                            filter_recr = [&](uint32_t il) {
+                                return il < hparams.n_layer() && hparams.is_recr(il);
+                            };
+                        }
+
+                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
+                            filter_idx = mtp_qwen4exp_qsa
+                                ? llama_memory_hybrid::layer_filter_cb([&](uint32_t il) { return il >= hparams.n_layer(); })
+                                : llama_memory_hybrid::layer_filter_cb([&](uint32_t il) {
+                                    return il < hparams.n_layer() && !hparams.is_recr(il);
+                                });
                         }
                     }
 
@@ -2689,6 +2699,9 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.ple_io_threads              =*/ 64,
+        /*.ple_cache_mb                =*/ 256,
+        /*.path_ple                    =*/ nullptr,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
@@ -2700,6 +2713,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.ple_on_disk                 =*/ false,
+        /*.ple_direct_io               =*/ true,
     };
 
     return result;

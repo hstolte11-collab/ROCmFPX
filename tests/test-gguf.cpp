@@ -128,6 +128,9 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
 
         std::array<int64_t, GGML_MAX_DIMS> shape = {1, 1, 1, 1};
         shape[0] = (1 + rng() % 10) * ggml_blck_size(type);
+        if (type == GGML_TYPE_Q3_PLE_K160_UE4M4 || type == GGML_TYPE_Q3_PLE_K160_RZ_S3) {
+            shape[0] = ggml_blck_size(type);
+        }
         const int n_dims = 1 + rng() % GGML_MAX_DIMS;
         for (int i = 1; i < n_dims; ++i) {
             shape[i] = 1 + rng() % 10;
@@ -155,7 +158,7 @@ static std::vector<std::pair<enum gguf_type, enum gguf_type>> get_kv_types(std::
             continue;
         }
 
-        kv_types.push_back(std::make_pair(type, gguf_type(-1)));
+        kv_types.push_back(std::make_pair(type, GGUF_TYPE_COUNT));
     }
     std::shuffle(kv_types.begin(), kv_types.end(), rng);
 
@@ -994,6 +997,9 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t 
         const int n_dims = 1 + rng() % GGML_MAX_DIMS;
         int64_t ne[GGML_MAX_DIMS];
         ne[0] = (1 + rng() % 10) * ggml_blck_size(type);
+        if (type == GGML_TYPE_Q3_PLE_K160_UE4M4 || type == GGML_TYPE_Q3_PLE_K160_RZ_S3) {
+            ne[0] = ggml_blck_size(type);
+        }
         for (int j = 1; j < n_dims; ++j) {
             ne[j] = 1 + rng() % 10;
         }

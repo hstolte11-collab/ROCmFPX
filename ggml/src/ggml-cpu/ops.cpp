@@ -5176,6 +5176,9 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q3_PLE_UE4M4_G16:
+        case GGML_TYPE_Q3_PLE_K160_UE4M4:
+        case GGML_TYPE_Q3_PLE_K160_RZ_S3:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;
@@ -5933,6 +5936,11 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q4_RZ5_FAST:
+        case GGML_TYPE_Q4_UE4M4_FAST:
+        case GGML_TYPE_Q3_PLE_UE4M4_G16:
+        case GGML_TYPE_Q3_PLE_K160_UE4M4:
+        case GGML_TYPE_Q3_PLE_K160_RZ_S3:
         case GGML_TYPE_Q8_K:
         case GGML_TYPE_I8:
         case GGML_TYPE_I16:

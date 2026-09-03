@@ -25,15 +25,22 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
 
-    # the MTP block is a separate draft head; vLLM drops it too
-    supports_mtp_export = False
-    no_mtp = True
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # only the shard names, so the table itself is never held
         self._ple_shards: dict[int, str] = {}
         self._ple_row_dim: int | None = None
+        self._mtp_fc_parts: dict[str, Tensor] = {}
+
+    @classmethod
+    def filter_tensors(cls, item):
+        titem = super().filter_tensors(item)
+        if titem is None:
+            return None
+        name, gen = titem
+        if name.startswith("mtp.hyper_connection_mixer."):
+            name = name.replace("mtp.hyper_connection_mixer.", "model.hyper_connection_mixer.", 1)
+        return name, gen
 
     def _read_hash_constants(self, suffix: str) -> list[int]:
         """Read an int64 PLE constant straight from the checkpoint.
@@ -66,6 +73,9 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         self.gguf_writer.add_attention_compress_ratios(
             [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
         )
+
+        if self.mtp_only:
+            return
 
         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
         # so emit no PLE keys rather than optional ones
@@ -106,6 +116,20 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         return int(eos)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight"):
+            if name in self._mtp_fc_parts:
+                raise ValueError(f"duplicate Qwen4Exp MTP projection source {name}")
+            self._mtp_fc_parts[name] = data_torch
+            if len(self._mtp_fc_parts) < 2:
+                return []
+            embedding = self._mtp_fc_parts.pop("mtp.fc_embedding.weight")
+            hidden = self._mtp_fc_parts.pop("mtp.fc_hidden.weight")
+            fused = torch.cat((embedding, hidden), dim=1)
+            return [(
+                self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_EH_PROJ, self.hparams["num_hidden_layers"], ".weight"),
+                fused,
+            )]
+
         # int64 hash constants must stay exact; 1-D tensors force F32, so use KV
         if name.endswith("ple_embedding.layer_multipliers"):
             self._ple_multipliers = [int(x) for x in data_torch.tolist()]
@@ -140,6 +164,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
         return super().modify_tensors(data_torch, name, bid)
 
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        gguf_name = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD] + ".weight"
+        if self.qwen4exp_ple_rzs3_manifest is not None and new_name == gguf_name:
+            return gguf.GGMLQuantizationType.Q3_PLE_K160_RZ_S3
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
     # the shards concatenate into a tensor of well over 100 GB
     # use LazyChunkedTensor here, a single shard resident at a time
     def _place_ple_shard(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
@@ -163,12 +193,19 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
                     f"PLE shard {shard} has row dim {int(shape[-1])}, expected {self._ple_row_dim}")
             rows += int(shape[0])
 
-        table = gguf.LazyChunkedTensor(
-            [self._load_ple_shard(shard) for shard in shards],
-            shape=(rows, self._ple_row_dim),
-            dtype=np.float32,
-        )
         gguf_name = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD]
+        if self.qwen4exp_ple_rzs3_manifest is not None:
+            table = gguf.LazyRawChunkedTensor.from_manifest(
+                self.qwen4exp_ple_rzs3_manifest,
+                qtype=gguf.GGMLQuantizationType.Q3_PLE_K160_RZ_S3,
+                expected_shape=(rows, self._ple_row_dim),
+            )
+        else:
+            table = gguf.LazyChunkedTensor(
+                [self._load_ple_shard(shard) for shard in shards],
+                shape=(rows, self._ple_row_dim),
+                dtype=np.float32,
+            )
         return [(gguf_name + ".weight", cast(Tensor, table))]
 
     def _load_ple_shard(self, name: str):
@@ -182,6 +219,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     def prepare_tensors(self):
         super().prepare_tensors()
+        if self._mtp_fc_parts:
+            raise ValueError(f"unpaired Qwen4Exp MTP projection sources: {sorted(self._mtp_fc_parts)}")
         n_parts = self.hparams.get("split_ngram_parts", 0)
         if self._ple_shards and len(self._ple_shards) != n_parts:
             raise ValueError(

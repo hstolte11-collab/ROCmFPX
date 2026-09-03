@@ -119,6 +119,23 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+static __device__ __forceinline__ void dequantize_q4_rz5_fast(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q4_rz5_fast * x = (const block_q4_rz5_fast *) vx;
+    const uint8_t q = x[ib].codes[iqs];
+    const bool negative_mode = (x[ib].metadata & 0x80) != 0;
+    const float d = task13_ue4m3_to_f32(x[ib].metadata);
+    v.x = d * task13_rz5_value(q, negative_mode);
+    v.y = d * task13_rz5_value(q >> 4, negative_mode);
+}
+
+static __device__ __forceinline__ void dequantize_q4_ue4m4_fast(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q4_ue4m4_fast * x = (const block_q4_ue4m4_fast *) vx;
+    const uint8_t q = x[ib].codes[iqs];
+    const float d = task13_ue4m4_to_f32(x[ib].metadata);
+    v.x = d * task13_c10_value(q);
+    v.y = d * task13_c10_value(q >> 4);
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the

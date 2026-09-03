@@ -430,7 +430,12 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_COUNT   = 43,
+        GGML_TYPE_Q4_RZ5_FAST   = 69,
+        GGML_TYPE_Q4_UE4M4_FAST = 71,
+        GGML_TYPE_Q3_PLE_UE4M4_G16 = 109,
+        GGML_TYPE_Q3_PLE_K160_UE4M4 = 110,
+        GGML_TYPE_Q3_PLE_K160_RZ_S3 = 111,
+        GGML_TYPE_COUNT   = 112,
     };
 
     // precision

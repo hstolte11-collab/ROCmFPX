@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-mtp-state.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -894,6 +895,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return;
         }
         if (data.size() != sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) {
+            pending_pos_last[seq_id] = -1;
+            pending_g_last[seq_id].clear();
             return;
         }
 
@@ -1757,6 +1760,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+    }
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            data.clear();
+            return false;
+        }
+
+        return common_speculative_mtp_state::encode(pending_h[seq_id], data);
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        std::vector<float> restored;
+        if (!common_speculative_mtp_state::decode(data, n_embd, restored)) {
+            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            return;
+        }
+
+        pending_h[seq_id] = std::move(restored);
     }
 };
 

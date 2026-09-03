@@ -9,6 +9,8 @@
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
+#include "ggml-rocmfp3-ple.h"
+#include "ggml-rocmfp4-v2-f1.h"
 
 #ifdef GGML_USE_CPU_HBM
 #include <hbwmalloc.h>
@@ -942,6 +944,44 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_Q4_RZ5_FAST] = {
+        .type_name                = "q4_rz5_fast",
+        .blck_size                = GGML_ROCMFP4_V2_F1_BLOCK_WEIGHTS,
+        .type_size                = sizeof(ggml_rocmfp4_v2_f1_fast_block),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_rocmfp4_v2_f1_dequantize_q4_rz5_fast,
+        .from_float_ref           = (ggml_from_float_t) ggml_rocmfp4_v2_f1_quantize_q4_rz5_fast_ref,
+    },
+    [GGML_TYPE_Q4_UE4M4_FAST] = {
+        .type_name                = "q4_ue4m4_fast",
+        .blck_size                = GGML_ROCMFP4_V2_F1_BLOCK_WEIGHTS,
+        .type_size                = sizeof(ggml_rocmfp4_v2_f1_fast_block),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) ggml_rocmfp4_v2_f1_dequantize_q4_ue4m4_fast,
+        .from_float_ref           = (ggml_from_float_t) ggml_rocmfp4_v2_f1_quantize_q4_ue4m4_fast_ref,
+    },
+    [GGML_TYPE_Q3_PLE_UE4M4_G16] = {
+        .type_name                = "q3_ple_ue4m4_g16",
+        .blck_size                = QK_Q3_PLE_UE4M4_G16,
+        .type_size                = sizeof(block_q3_ple_ue4m4_g16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q3_ple_ue4m4_g16,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q3_ple_ue4m4_g16_ref,
+    },
+    [GGML_TYPE_Q3_PLE_K160_UE4M4] = {
+        .type_name = "q3_ple_k160_ue4m4", .blck_size = QK_Q3_PLE_K160_UE4M4,
+        .type_size = sizeof(block_q3_ple_k160_ue4m4), .is_quantized = true,
+        .to_float = (ggml_to_float_t) dequantize_row_q3_ple_k160_ue4m4,
+        .from_float_ref = (ggml_from_float_t) quantize_row_q3_ple_k160_ue4m4_ref,
+    },
+    [GGML_TYPE_Q3_PLE_K160_RZ_S3] = {
+        .type_name = "q3_ple_k160_rz_s3",
+        .blck_size = QK_Q3_PLE_K160_RZ_S3,
+        .type_size = sizeof(block_q3_ple_k160_rz_s3),
+        .is_quantized = true,
+        .to_float = (ggml_to_float_t) dequantize_row_q3_ple_k160_rz_s3,
+        .from_float_ref = (ggml_from_float_t) quantize_row_q3_ple_k160_rz_s3_ref,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -1772,6 +1812,11 @@ static struct ggml_tensor * ggml_new_tensor_impl(
 
     GGML_ASSERT(type >= 0 && type < GGML_TYPE_COUNT);
     GGML_ASSERT(n_dims >= 1 && n_dims <= GGML_MAX_DIMS);
+    if (type == GGML_TYPE_Q3_PLE_UE4M4_G16 ||
+        type == GGML_TYPE_Q3_PLE_K160_UE4M4 ||
+        type == GGML_TYPE_Q3_PLE_K160_RZ_S3) {
+        GGML_ASSERT(ggml_rocmfp3_ple_validate_row_width(type, ne[0]));
+    }
 
     // find the base tensor and absolute offset
     if (view_src != NULL && view_src->view_src != NULL) {
@@ -7992,6 +8037,11 @@ size_t ggml_quantize_chunk(
     switch (type) {
         case GGML_TYPE_Q1_0:    result = quantize_q1_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q4_RZ5_FAST:
+        case GGML_TYPE_Q4_UE4M4_FAST:
+            type_traits[type].from_float_ref(src + start, (char *) dst + start_row * row_size, n);
+            result = nrows * row_size;
+            break;
         case GGML_TYPE_Q4_0:    result = quantize_q4_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_1:    result = quantize_q4_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_0:    result = quantize_q5_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
@@ -8015,6 +8065,11 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_IQ1_M:   result = quantize_iq1_m  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ4_NL:  result = quantize_iq4_nl (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ4_XS:  result = quantize_iq4_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q3_PLE_UE4M4_G16:
+        case GGML_TYPE_Q3_PLE_K160_UE4M4:
+        case GGML_TYPE_Q3_PLE_K160_RZ_S3:
+            result = ggml_rocmfp3_ple_quantize_rows(type, src + start, (char *) dst + start_row * row_size, nrows, n_per_row);
+            break;
         case GGML_TYPE_F16:
             {
                 size_t elemsize = sizeof(ggml_fp16_t);

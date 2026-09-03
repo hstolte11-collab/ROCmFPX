@@ -1718,6 +1718,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk"}, "PATH",
+        "directory for the persistent prompt/KV cache (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_path = value;
+            if (!fs_is_directory(params.cache_disk_path)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            if (!params.cache_disk_path.empty() && params.cache_disk_path.back() != DIRECTORY_SEPARATOR) {
+                params.cache_disk_path += DIRECTORY_SEPARATOR;
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max"}, "N",
+        string_format("maximum persistent cache size in MiB (default: %d, 0 = unlimited)", (int) (params.cache_disk_max_bytes / (1024 * 1024))),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cache-disk-max must be >= 0");
+            }
+            params.cache_disk_max_bytes = (int64_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-block"}, "N",
+        string_format("token block size for persistent cache lookup (default: %d)", params.cache_disk_block),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("--cache-disk-block must be > 0");
+            }
+            params.cache_disk_block = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_BLOCK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
@@ -2741,6 +2774,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    add_opt(common_arg(
+        {"--ngram-on-disk"},
+        "keep the Qwen4Exp per_layer_token_embd table on disk and pread only gathered rows",
+        [](common_params & params) {
+            params.ple_on_disk = true;
+        }
+    ).set_env("LLAMA_ARG_NGRAM_ON_DISK"));
+    add_opt(common_arg(
+        {"-mp", "--model-ple"}, "FNAME",
+        "read Qwen4Exp per_layer_token_embd from this GGUF; implies --ngram-on-disk",
+        [](common_params & params, const std::string & value) {
+            params.path_ple = value;
+            params.ple_on_disk = true;
+        }
+    ).set_env("LLAMA_ARG_MODEL_PLE"));
+    add_opt(common_arg(
+        {"--ngram-io-threads"}, "N",
+        string_format("parallel readers for --ngram-on-disk (default: %d)", params.ple_io_threads),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("ngram I/O threads must be positive");
+            }
+            params.ple_io_threads = value;
+        }
+    ).set_env("LLAMA_ARG_NGRAM_IO_THREADS"));
+    add_opt(common_arg(
+        {"--ngram-cache"}, "MiB",
+        string_format("raw-row cache for --ngram-on-disk, 0 disables (default: %d)", params.ple_cache_mb),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ngram cache must not be negative");
+            }
+            params.ple_cache_mb = value;
+        }
+    ).set_env("LLAMA_ARG_NGRAM_CACHE"));
+    add_opt(common_arg(
+        {"--ngram-direct-io"}, {"--no-ngram-direct-io"},
+        string_format("read on-disk Qwen4Exp PLE rows with O_DIRECT (default: %s)", params.ple_direct_io ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.ple_direct_io = value;
+        }
+    ).set_env("LLAMA_ARG_NGRAM_DIRECT_IO"));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

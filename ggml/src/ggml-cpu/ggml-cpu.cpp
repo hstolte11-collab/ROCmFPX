@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-rocmfp3-ple.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -429,6 +430,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    const auto is_ple_type = [](ggml_type type) {
+        return type == GGML_TYPE_Q3_PLE_UE4M4_G16 ||
+               type == GGML_TYPE_Q3_PLE_K160_UE4M4 ||
+               type == GGML_TYPE_Q3_PLE_K160_RZ_S3;
+    };
+    if (is_ple_type(op->type) || (src0 && is_ple_type(src0->type)) || (src1 && is_ple_type(src1->type))) {
+        return op->op == GGML_OP_GET_ROWS && src0 && src1 &&
+            is_ple_type(src0->type) &&
+            ggml_rocmfp3_ple_validate_row_width(src0->type, src0->ne[0]) &&
+            src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -451,7 +464,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
-            return src1->type == GGML_TYPE_F32 || src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
+            return ggml_get_type_traits_cpu(src0->type)->vec_dot != nullptr &&
+                (src1->type == GGML_TYPE_F32 || src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type);
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;

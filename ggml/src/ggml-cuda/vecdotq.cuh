@@ -328,6 +328,40 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     return d * sumi;
 }
 
+#define VDR_Q4_RZ5_FAST_Q8_1_MMVQ 2
+#define VDR_Q4_UE4M4_FAST_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float vec_dot_q4_rz5_fast_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_q4_rz5_fast * bq4 = (const block_q4_rz5_fast *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    const bool negative_mode = (bq4->metadata & 0x80) != 0;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_Q4_RZ5_FAST_Q8_1_MMVQ; ++l) {
+        const int packed = task13_get_qs_i32(bq4->codes, iqs + l);
+        const int2 values = task13_expand_nibbles_i8(packed, true, negative_mode);
+        sumi = ggml_cuda_dp4a(values.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(values.y, q8[l + 4], sumi);
+    }
+    return __low2float(bq8_1->ds) * task13_ue4m3_to_f32(bq4->metadata) * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_q4_ue4m4_fast_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_q4_ue4m4_fast * bq4 = (const block_q4_ue4m4_fast *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_Q4_UE4M4_FAST_Q8_1_MMVQ; ++l) {
+        const int packed = task13_get_qs_i32(bq4->codes, iqs + l);
+        const int2 values = task13_expand_nibbles_i8(packed, false, false);
+        sumi = ggml_cuda_dp4a(values.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(values.y, q8[l + 4], sumi);
+    }
+    return __low2float(bq8_1->ds) * task13_ue4m4_to_f32(bq4->metadata) * sumi;
+}
+
 #define VDR_NVFP4_Q8_1_MMVQ 4
 #define VDR_NVFP4_Q8_1_MMQ  8
 

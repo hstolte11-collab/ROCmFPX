@@ -581,6 +581,11 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    bool    ple_on_disk    = false;
+    bool    ple_direct_io  = true;
+    int32_t ple_io_threads = 64;
+    int32_t ple_cache_mb   = 256;
+    std::string path_ple   = "";
 
     bool single_turn       = false; // single turn chat conversation
 
@@ -630,6 +635,9 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    std::string cache_disk_path;
+    int64_t cache_disk_max_bytes = (int64_t) 32 * 1024 * 1024 * 1024;
+    int32_t cache_disk_block = 256;
 
     std::string hostname      = "127.0.0.1";
     std::string public_path   = "";                                                                         // NOLINT

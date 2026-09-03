@@ -40,6 +40,8 @@
 #include "vendors/cuda.h"
 #endif // defined(GGML_USE_HIP)
 
+#include "task13-rocmfp4-f1.cuh"
+
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 
@@ -1025,6 +1027,20 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
     static constexpr int qk = QK_MXFP4;
     static constexpr int qr = QR_MXFP4;
     static constexpr int qi = QI_MXFP4;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q4_RZ5_FAST> {
+    static constexpr int qk = QK_Q4_RZ5_FAST;
+    static constexpr int qr = QR_Q4_RZ5_FAST;
+    static constexpr int qi = QI_Q4_RZ5_FAST;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q4_UE4M4_FAST> {
+    static constexpr int qk = QK_Q4_UE4M4_FAST;
+    static constexpr int qr = QR_Q4_UE4M4_FAST;
+    static constexpr int qi = QI_Q4_UE4M4_FAST;
 };
 
 template<>

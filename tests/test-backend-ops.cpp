@@ -8468,6 +8468,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
     GGML_TYPE_Q8_0,
+    GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_Q4_UE4M4_FAST,
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
@@ -10421,6 +10422,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // qwen4exp Task 13 private-wire exact correctness geometries
+    for (int bs : {1, 8, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_F32, 512, 10, false, 640,  bs, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_F32, 512, 10, false, 2560, bs, 640));
+    }
+    for (ggml_type type : {GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_Q4_UE4M4_FAST}) {
+        for (int bs : {1, 9}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 320,   bs, 10240, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 10240, bs, 320,   {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -10603,6 +10616,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
         }
+    }
+
+    // qwen4exp Task 13 private-wire exact model geometries
+    for (int bs : {1, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_F32, 512, 10, false, 640,  bs, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_RZ5_FAST, GGML_TYPE_F32, 512, 10, false, 2560, bs, 640));
+    }
+    for (int bs : {1, 9}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_UE4M4_FAST, GGML_TYPE_F32, 320,   bs, 10240, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_UE4M4_FAST, GGML_TYPE_F32, 10240, bs, 320,   {1, 1}, {1, 1}));
     }
 
     // qwen3-30b-a3b

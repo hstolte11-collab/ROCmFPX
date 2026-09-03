@@ -78,6 +78,10 @@ def parse_args() -> argparse.Namespace:
         help="use more RAM by computing all outputs before writing (use in case lazy evaluation is broken)",
     )
     parser.add_argument(
+        "--qwen4exp-ple-rzs3-manifest", type=Path,
+        help="verified Task 9 direct-K160 RZ-S3 part manifest for Qwen4Exp PLE",
+    )
+    parser.add_argument(
         "--model-name", type=str, default=None,
         help="name of the model",
     )
@@ -247,6 +251,11 @@ def main() -> None:
             except NotImplementedError:
                 logger.error(f"Model {model_architecture} is not supported")
                 sys.exit(1)
+            if args.qwen4exp_ple_rzs3_manifest is not None and model_architecture not in (
+                "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"
+            ):
+                logger.error("--qwen4exp-ple-rzs3-manifest requires a Qwen4Exp model")
+                sys.exit(1)
         elif args.mmproj:
             assert hparams.get("vision_encoder") is not None, "This model does not support multimodal"
             from conversion.pixtral import PixtralModel
@@ -290,6 +299,7 @@ def main() -> None:
                                      target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
                                      fp8_as_q8=args.fp8_as_q8,
+                                     qwen4exp_ple_rzs3_manifest=args.qwen4exp_ple_rzs3_manifest,
                                      )
 
         if args.vocab_only:

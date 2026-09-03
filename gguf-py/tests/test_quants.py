@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from math import prod
 import os
 import sys
+import tempfile
 from pathlib import Path
 import ctypes
 import logging
@@ -21,6 +24,107 @@ if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent / 
 
 import gguf
 from gguf.constants import GGMLQuantizationType
+
+
+def test_q3_ple_k160_rzs3_shape_contract():
+    qtype = GGMLQuantizationType.Q3_PLE_K160_RZ_S3
+    assert qtype.value == 111
+    assert gguf.GGML_QUANT_SIZES[qtype] == (160, 70)
+    assert gguf.quant_shape_to_byte_shape((3, 160), qtype) == (3, 70)
+    assert gguf.quant_shape_from_byte_shape((3, 70), qtype) == (3, 160)
+    for shape in ((3, 320), (3, 32)):
+        try:
+            gguf.quant_shape_to_byte_shape(shape, qtype)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid RZ-S3 logical shape {shape}")
+    for shape in ((3, 140), (3, 14)):
+        try:
+            gguf.quant_shape_from_byte_shape(shape, qtype)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid RZ-S3 byte shape {shape}")
+
+
+def test_verified_raw_chunk_manifest_copies_exact_type111_bytes():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "parts").mkdir()
+        payloads = [bytes(range(70)), bytes(reversed(range(70))) * 2]
+        parts = []
+        row_start = 0
+        for shard_id, payload in enumerate(payloads):
+            path = root / "parts" / f"part-{shard_id:05d}.k160"
+            path.write_bytes(payload)
+            rows = len(payload) // 70
+            parts.append({
+                "shard_id": shard_id,
+                "tensor": f"shard_{shard_id}",
+                "rows": rows,
+                "output_bytes": len(payload),
+                "output_sha256": hashlib.sha256(payload).hexdigest(),
+                "path": f"parts/{path.name}",
+                "global_row_start": row_start,
+                "global_row_end": row_start + rows,
+            })
+            row_start += rows
+        manifest = {
+            "schema": "task9-rzs3-materialized-payload-v1",
+            "status": "PASS_FINAL_CPU_MATERIALIZED_RZS3_PAYLOAD",
+            "wire": {
+                "ggml_type_id": 111,
+                "ggml_type_name": "q3_ple_k160_rz_s3",
+                "block_values": 160,
+                "bytes_per_block": 70,
+            },
+            "parts": parts,
+            "final": {"active_bytes": 210, "padded_bytes": 210},
+        }
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        tensor = gguf.LazyRawChunkedTensor.from_manifest(
+            manifest_path,
+            qtype=GGMLQuantizationType.Q3_PLE_K160_RZ_S3,
+            expected_shape=(3, 160),
+        )
+        assert tensor.shape == (3, 70)
+        assert tensor.dtype == np.dtype(np.uint8)
+        assert tensor.quantize(GGMLQuantizationType.Q3_PLE_K160_RZ_S3) is tensor
+        try:
+            tensor.quantize(GGMLQuantizationType.F16)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("raw type-111 tensor accepted a different quant type")
+        output = root / "copied.bin"
+        with output.open("wb") as handle:
+            tensor.tofile(handle)
+        assert output.read_bytes() == b"".join(payloads)
+
+        (root / parts[1]["path"]).write_bytes(payloads[1][:-1] + b"x")
+        try:
+            with (root / "mutated.bin").open("wb") as handle:
+                tensor.tofile(handle)
+        except ValueError as exc:
+            assert "hash" in str(exc)
+        else:
+            raise AssertionError("same-size part mutation was accepted")
+
+        manifest["parts"][0]["path"] = "../escape.k160"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            gguf.LazyRawChunkedTensor.from_manifest(
+                manifest_path,
+                qtype=GGMLQuantizationType.Q3_PLE_K160_RZ_S3,
+                expected_shape=(3, 160),
+            )
+        except ValueError as exc:
+            assert "escape" in str(exc)
+        else:
+            raise AssertionError("manifest path escape was accepted")
 
 
 logger = logging.getLogger("test-quants")

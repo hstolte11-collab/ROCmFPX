@@ -323,6 +323,12 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        int32_t ple_io_threads; // parallel pread workers for an on-disk Qwen4Exp PLE table
+        int32_t ple_cache_mb;   // in-memory raw-row cache, 0 disables
+
+        // Optional GGUF containing per_layer_token_embd.weight. NULL reads it from the main model.
+        const char * path_ple;
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 
@@ -347,6 +353,8 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool ple_on_disk;     // keep Qwen4Exp per_layer_token_embd.weight on disk
+        bool ple_direct_io;   // use O_DIRECT for on-disk PLE row reads
     };
 
     struct llama_sampler_seq_config {
